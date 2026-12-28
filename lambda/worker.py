@@ -16,11 +16,11 @@ def process(message):
         raise Exception("Failing on purpose")
 
 
-def save_job(record, status, error=None):
+def save_job(job, status, error=None):
     """Write the job's row, replacing the row from any earlier try."""
     item = {
-        "job_id": record["messageId"],
-        "message": record["body"],
+        "job_id": job["job_id"],
+        "message": job["message"],
         "status": status,
         "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
@@ -29,13 +29,12 @@ def save_job(record, status, error=None):
     jobs_table.put_item(Item=item)
 
 
-def handler(event, context):
-    """Process each SQS message and record whether it worked."""
-    for record in event["Records"]:
-        logger.info("Message %s: %s", record["messageId"], record["body"])
-        try:
-            process(record["body"])
-        except Exception as error:
-            save_job(record, "failed", error)
-            raise
-        save_job(record, "done")
+def handler(job, context):
+    """Process one job from the workflow and record whether it worked."""
+    logger.info("Job %s: %s", job["job_id"], job["message"])
+    try:
+        process(job["message"])
+    except Exception as error:
+        save_job(job, "failed", error)
+        raise
+    save_job(job, "done")

@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import logging
 import sys
 from unittest.mock import Mock
@@ -20,6 +21,40 @@ def template() -> Template:
     return Template.from_stack(stack)
 
 
+def only_id(template: Template, resource_type: str, properties: dict) -> str:
+    """Return the ID of the one resource that has these properties."""
+    [resource_id] = template.find_resources(resource_type, {"Properties": properties})
+    return resource_id
+
+
+@pytest.fixture(scope="module")
+def dead_letter_queue_id(template: Template) -> str:
+    return only_id(
+        template, "AWS::SQS::Queue", {"MessageRetentionPeriod": 14 * 24 * 60 * 60}
+    )
+
+
+@pytest.fixture(scope="module")
+def work_queue_id(template: Template) -> str:
+    return only_id(template, "AWS::SQS::Queue", {"VisibilityTimeout": 5 * 60})
+
+
+@pytest.fixture(scope="module")
+def steps(template: Template) -> dict:
+    """Return the workflow's steps, with resource IDs in place of ARNs."""
+    [workflow] = template.find_resources("AWS::StepFunctions::StateMachine").values()
+    _, parts = workflow["Properties"]["DefinitionString"]["Fn::Join"]
+
+    def as_text(part) -> str:
+        if isinstance(part, str):
+            return part
+        return part["Ref"] if "Ref" in part else part["Fn::GetAtt"][0]
+
+    definition = json.loads("".join(as_text(part) for part in parts))
+    assert definition["StartAt"] == "Read job"
+    return definition["States"]
+
+
 def test_creates_two_queues(template: Template) -> None:
     template.resource_count_is("AWS::SQS::Queue", 2)
 
@@ -31,14 +66,9 @@ def test_dead_letter_queue_keeps_messages_for_14_days(template: Template) -> Non
     )
 
 
-def test_work_queue_sends_failures_to_dead_letter_queue(template: Template) -> None:
-    dead_letter_queues = template.find_resources(
-        "AWS::SQS::Queue",
-        {"Properties": {"MessageRetentionPeriod": 14 * 24 * 60 * 60}},
-    )
-    assert len(dead_letter_queues) == 1
-    dead_letter_queue_id = next(iter(dead_letter_queues))
-
+def test_work_queue_keeps_messages_that_cannot_start_a_workflow(
+    template: Template, dead_letter_queue_id: str
+) -> None:
     template.has_resource_properties(
         "AWS::SQS::Queue",
         {
@@ -62,25 +92,71 @@ def test_worker_runs_the_handler_in_worker_py(template: Template) -> None:
     )
 
 
-def test_work_queue_triggers_worker(template: Template) -> None:
-    work_queues = template.find_resources(
-        "AWS::SQS::Queue", {"Properties": {"VisibilityTimeout": 5 * 60}}
-    )
-    workers = template.find_resources(
-        "AWS::Lambda::Function", {"Properties": {"Handler": "worker.handler"}}
-    )
-    assert len(work_queues) == 1
-    assert len(workers) == 1
+def test_each_work_queue_message_starts_one_workflow(
+    template: Template, work_queue_id: str
+) -> None:
+    workflow_id = only_id(template, "AWS::StepFunctions::StateMachine", {})
 
-    template.resource_count_is("AWS::Lambda::EventSourceMapping", 1)
+    template.resource_count_is("AWS::Pipes::Pipe", 1)
     template.has_resource_properties(
-        "AWS::Lambda::EventSourceMapping",
+        "AWS::Pipes::Pipe",
         {
-            "EventSourceArn": {"Fn::GetAtt": [next(iter(work_queues)), "Arn"]},
-            "FunctionName": {"Ref": next(iter(workers))},
-            "BatchSize": 1,
+            "Source": {"Fn::GetAtt": [work_queue_id, "Arn"]},
+            "SourceParameters": {"SqsQueueParameters": {"BatchSize": 1}},
+            "Target": {"Ref": workflow_id},
         },
     )
+
+
+def test_work_queue_no_longer_triggers_worker_directly(template: Template) -> None:
+    template.resource_count_is("AWS::Lambda::EventSourceMapping", 0)
+
+
+def test_workflow_passes_the_job_to_the_worker(template: Template, steps: dict) -> None:
+    worker_id = only_id(
+        template, "AWS::Lambda::Function", {"Handler": "worker.handler"}
+    )
+
+    assert steps["Read job"]["Parameters"] == {
+        "job_id.$": "$[0].messageId",
+        "message.$": "$[0].body",
+    }
+    assert steps["Read job"]["Next"] == "Run worker"
+    assert steps["Run worker"]["Parameters"] == {
+        "FunctionName": worker_id,
+        "Payload.$": "$",
+    }
+    assert steps["Run worker"]["Next"] == "Job done"
+    assert steps["Job done"]["Type"] == "Succeed"
+
+
+def test_workflow_tries_the_worker_three_times(steps: dict) -> None:
+    [retry] = steps["Run worker"]["Retry"]
+    assert retry["ErrorEquals"] == ["States.ALL"]
+    assert retry["MaxAttempts"] == 2  # retries after the first try
+
+
+def test_failed_job_goes_to_dead_letter_queue_and_is_marked_failed(
+    steps: dict, dead_letter_queue_id: str
+) -> None:
+    [catch] = steps["Run worker"]["Catch"]
+    assert catch["ErrorEquals"] == ["States.ALL"]
+    assert catch["Next"] == "Send to DeadLetterQueue"
+
+    send = steps["Send to DeadLetterQueue"]
+    assert send["Resource"].endswith(":states:::sqs:sendMessage")
+    assert send["Parameters"] == {
+        "QueueUrl": dead_letter_queue_id,
+        "MessageBody.$": "$.message",
+    }
+    assert send["Next"] == "Mark job as failed"
+
+    mark = steps["Mark job as failed"]
+    assert mark["Resource"].endswith(":states:::dynamodb:updateItem")
+    assert mark["Parameters"]["Key"] == {"job_id": {"S.$": "$.job_id"}}
+    assert mark["Parameters"]["ExpressionAttributeValues"][":failed"] == {"S": "failed"}
+    assert mark["Next"] == "Job failed"
+    assert steps["Job failed"]["Type"] == "Fail"
 
 
 def test_worker_logs_are_kept_for_one_week(template: Template) -> None:
@@ -135,30 +211,19 @@ def worker(monkeypatch: pytest.MonkeyPatch):
     return module
 
 
-def sqs_event(*bodies: str) -> dict:
-    return {
-        "Records": [
-            {"messageId": str(number), "body": body}
-            for number, body in enumerate(bodies, start=1)
-        ]
-    }
-
-
 def saved_rows(worker) -> list[dict]:
     return [call.kwargs["Item"] for call in worker.jobs_table.put_item.call_args_list]
 
 
-def test_worker_logs_every_message_body(
-    worker, caplog: pytest.LogCaptureFixture
-) -> None:
+def test_worker_logs_the_job(worker, caplog: pytest.LogCaptureFixture) -> None:
     with caplog.at_level(logging.INFO):
-        worker.handler(sqs_event("first job", "second job"), None)
+        worker.handler({"job_id": "1", "message": "hello"}, None)
 
-    assert caplog.messages == ["Message 1: first job", "Message 2: second job"]
+    assert caplog.messages == ["Job 1: hello"]
 
 
 def test_worker_saves_finished_job_as_done(worker) -> None:
-    worker.handler(sqs_event("hello"), None)
+    worker.handler({"job_id": "1", "message": "hello"}, None)
 
     [row] = saved_rows(worker)
     assert row.pop("updated_at")
@@ -167,7 +232,7 @@ def test_worker_saves_finished_job_as_done(worker) -> None:
 
 def test_worker_saves_failed_job_then_raises(worker) -> None:
     with pytest.raises(Exception, match="Failing on purpose"):
-        worker.handler(sqs_event("please fail"), None)
+        worker.handler({"job_id": "1", "message": "please fail"}, None)
 
     [row] = saved_rows(worker)
     assert row.pop("updated_at")
