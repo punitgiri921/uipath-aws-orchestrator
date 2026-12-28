@@ -1,6 +1,13 @@
-from aws_cdk import Duration, Stack
+from pathlib import Path
+
+from aws_cdk import CfnOutput, Duration, RemovalPolicy, Stack
+from aws_cdk import aws_lambda as lambda_
+from aws_cdk import aws_lambda_event_sources as event_sources
+from aws_cdk import aws_logs as logs
 from aws_cdk import aws_sqs as sqs
 from constructs import Construct
+
+LAMBDA_DIR = Path(__file__).resolve().parent.parent / "lambda"
 
 
 class AwsOrchestratorProjectStack(Stack):
@@ -22,3 +29,28 @@ class AwsOrchestratorProjectStack(Stack):
                 queue=dead_letter_queue,
             ),
         )
+
+        worker_logs = logs.LogGroup(
+            self,
+            "WorkerLogs",
+            retention=logs.RetentionDays.ONE_WEEK,
+            removal_policy=RemovalPolicy.DESTROY,
+        )
+
+        self.worker = lambda_.Function(
+            self,
+            "Worker",
+            runtime=lambda_.Runtime.PYTHON_3_13,
+            handler="worker.handler",
+            code=lambda_.Code.from_asset(
+                str(LAMBDA_DIR),
+                exclude=["desktop.ini", "__pycache__"],
+            ),
+            timeout=Duration.seconds(30),
+            log_group=worker_logs,
+        )
+
+        self.worker.add_event_source(event_sources.SqsEventSource(self.work_queue))
+
+        CfnOutput(self, "WorkQueueUrl", value=self.work_queue.queue_url)
+        CfnOutput(self, "WorkerLogGroupName", value=worker_logs.log_group_name)
