@@ -112,6 +112,32 @@ def test_work_queue_no_longer_triggers_worker_directly(template: Template) -> No
     template.resource_count_is("AWS::Lambda::EventSourceMapping", 0)
 
 
+def test_schedule_sends_a_job_to_work_queue_every_hour(
+    template: Template, work_queue_id: str
+) -> None:
+    template.resource_count_is("AWS::Scheduler::Schedule", 1)
+    template.has_resource_properties(
+        "AWS::Scheduler::Schedule",
+        {
+            "ScheduleExpression": "rate(1 hour)",
+            "State": "ENABLED",
+            "Target": {
+                "Arn": {"Fn::GetAtt": [work_queue_id, "Arn"]},
+                "Input": "Scheduled job",
+            },
+        },
+    )
+
+
+def test_schedule_can_run_faster_for_a_quick_test() -> None:
+    app = cdk.App(context={"schedule_minutes": "1"})
+    stack = AwsOrchestratorProjectStack(app, "QuickTestStack")
+
+    Template.from_stack(stack).has_resource_properties(
+        "AWS::Scheduler::Schedule", {"ScheduleExpression": "rate(1 minute)"}
+    )
+
+
 def test_workflow_passes_the_job_to_the_worker(template: Template, steps: dict) -> None:
     worker_id = only_id(
         template, "AWS::Lambda::Function", {"Handler": "worker.handler"}

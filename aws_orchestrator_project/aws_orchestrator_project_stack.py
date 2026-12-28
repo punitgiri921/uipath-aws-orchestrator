@@ -6,12 +6,17 @@ from aws_cdk import aws_iam as iam
 from aws_cdk import aws_lambda as lambda_
 from aws_cdk import aws_logs as logs
 from aws_cdk import aws_pipes as pipes
+from aws_cdk import aws_scheduler as scheduler
+from aws_cdk import aws_scheduler_targets as scheduler_targets
 from aws_cdk import aws_sqs as sqs
 from aws_cdk import aws_stepfunctions as sfn
 from aws_cdk import aws_stepfunctions_tasks as tasks
 from constructs import Construct
 
 LAMBDA_DIR = Path(__file__).resolve().parent.parent / "lambda"
+
+SCHEDULE_MINUTES = 60
+SCHEDULED_MESSAGE = "Scheduled job"
 
 
 class AwsOrchestratorProjectStack(Stack):
@@ -181,6 +186,23 @@ class AwsOrchestratorProjectStack(Stack):
             ),
         )
         pipe.node.add_dependency(pipe_role)
+
+        # For a quick test: cdk deploy -c schedule_minutes=1
+        schedule_minutes = int(
+            self.node.try_get_context("schedule_minutes") or SCHEDULE_MINUTES
+        )
+        scheduler.Schedule(
+            self,
+            "JobSchedule",
+            description="Sends a job to WorkQueue on a timer",
+            schedule=scheduler.ScheduleExpression.rate(
+                Duration.minutes(schedule_minutes)
+            ),
+            target=scheduler_targets.SqsSendMessage(
+                self.work_queue,
+                input=scheduler.ScheduleTargetInput.from_text(SCHEDULED_MESSAGE),
+            ),
+        )
 
         CfnOutput(self, "WorkQueueUrl", value=self.work_queue.queue_url)
         CfnOutput(self, "WorkerLogGroupName", value=worker_logs.log_group_name)
