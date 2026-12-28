@@ -7,3 +7,12 @@ __pycache__
 # CDK asset staging directory
 .cdk.staging
 cdk.out
+
+# Local learning notes (contain AWS account IDs)
+docs/learning_tracker.html
+
+# Private or machine-specific files
+.env
+.env.*
+cdk.context.json
+desktop.ini
