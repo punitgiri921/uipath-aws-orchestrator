@@ -1,5 +1,7 @@
 import importlib.util
 import logging
+import sys
+from unittest.mock import Mock
 
 import aws_cdk as cdk
 import pytest
@@ -76,6 +78,7 @@ def test_work_queue_triggers_worker(template: Template) -> None:
         {
             "EventSourceArn": {"Fn::GetAtt": [next(iter(work_queues)), "Arn"]},
             "FunctionName": {"Ref": next(iter(workers))},
+            "BatchSize": 1,
         },
     )
 
@@ -84,18 +87,93 @@ def test_worker_logs_are_kept_for_one_week(template: Template) -> None:
     template.has_resource_properties("AWS::Logs::LogGroup", {"RetentionInDays": 7})
 
 
-def test_worker_logs_every_message_body(caplog: pytest.LogCaptureFixture) -> None:
+def test_jobs_table_has_one_row_per_job_id(template: Template) -> None:
+    template.has_resource_properties(
+        "AWS::DynamoDB::Table",
+        {
+            "KeySchema": [{"AttributeName": "job_id", "KeyType": "HASH"}],
+            "BillingMode": "PAY_PER_REQUEST",
+        },
+    )
+
+
+def test_worker_can_only_write_rows_to_jobs_table(template: Template) -> None:
+    tables = template.find_resources("AWS::DynamoDB::Table")
+    assert len(tables) == 1
+    jobs_table_id = next(iter(tables))
+
+    template.has_resource_properties(
+        "AWS::Lambda::Function",
+        {"Environment": {"Variables": {"JOBS_TABLE_NAME": {"Ref": jobs_table_id}}}},
+    )
+    template.has_resource_properties(
+        "AWS::IAM::Policy",
+        {
+            "PolicyDocument": {
+                "Statement": Match.array_with(
+                    [
+                        {
+                            "Action": "dynamodb:PutItem",
+                            "Effect": "Allow",
+                            "Resource": [{"Fn::GetAtt": [jobs_table_id, "Arn"]}],
+                        }
+                    ]
+                )
+            }
+        },
+    )
+
+
+@pytest.fixture
+def worker(monkeypatch: pytest.MonkeyPatch):
+    """Load worker.py with a fake boto3, so no test can reach AWS."""
+    monkeypatch.setitem(sys.modules, "boto3", Mock())
+    monkeypatch.setenv("JOBS_TABLE_NAME", "test-jobs")
     spec = importlib.util.spec_from_file_location("worker", LAMBDA_DIR / "worker.py")
-    worker = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(worker)
-    event = {
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def sqs_event(*bodies: str) -> dict:
+    return {
         "Records": [
-            {"messageId": "1", "body": "first job"},
-            {"messageId": "2", "body": "second job"},
+            {"messageId": str(number), "body": body}
+            for number, body in enumerate(bodies, start=1)
         ]
     }
 
+
+def saved_rows(worker) -> list[dict]:
+    return [call.kwargs["Item"] for call in worker.jobs_table.put_item.call_args_list]
+
+
+def test_worker_logs_every_message_body(
+    worker, caplog: pytest.LogCaptureFixture
+) -> None:
     with caplog.at_level(logging.INFO):
-        worker.handler(event, None)
+        worker.handler(sqs_event("first job", "second job"), None)
 
     assert caplog.messages == ["Message 1: first job", "Message 2: second job"]
+
+
+def test_worker_saves_finished_job_as_done(worker) -> None:
+    worker.handler(sqs_event("hello"), None)
+
+    [row] = saved_rows(worker)
+    assert row.pop("updated_at")
+    assert row == {"job_id": "1", "message": "hello", "status": "done"}
+
+
+def test_worker_saves_failed_job_then_raises(worker) -> None:
+    with pytest.raises(Exception, match="Failing on purpose"):
+        worker.handler(sqs_event("please fail"), None)
+
+    [row] = saved_rows(worker)
+    assert row.pop("updated_at")
+    assert row == {
+        "job_id": "1",
+        "message": "please fail",
+        "status": "failed",
+        "error": "Failing on purpose",
+    }

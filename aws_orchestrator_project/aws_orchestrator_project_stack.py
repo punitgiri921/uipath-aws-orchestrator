@@ -1,6 +1,7 @@
 from pathlib import Path
 
 from aws_cdk import CfnOutput, Duration, RemovalPolicy, Stack
+from aws_cdk import aws_dynamodb as dynamodb
 from aws_cdk import aws_lambda as lambda_
 from aws_cdk import aws_lambda_event_sources as event_sources
 from aws_cdk import aws_logs as logs
@@ -30,6 +31,17 @@ class AwsOrchestratorProjectStack(Stack):
             ),
         )
 
+        self.jobs_table = dynamodb.Table(
+            self,
+            "Jobs",
+            partition_key=dynamodb.Attribute(
+                name="job_id",
+                type=dynamodb.AttributeType.STRING,
+            ),
+            billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
+            removal_policy=RemovalPolicy.DESTROY,
+        )
+
         worker_logs = logs.LogGroup(
             self,
             "WorkerLogs",
@@ -48,9 +60,15 @@ class AwsOrchestratorProjectStack(Stack):
             ),
             timeout=Duration.seconds(30),
             log_group=worker_logs,
+            environment={"JOBS_TABLE_NAME": self.jobs_table.table_name},
         )
 
-        self.worker.add_event_source(event_sources.SqsEventSource(self.work_queue))
+        self.jobs_table.grant(self.worker, "dynamodb:PutItem")
+
+        self.worker.add_event_source(
+            event_sources.SqsEventSource(self.work_queue, batch_size=1)
+        )
 
         CfnOutput(self, "WorkQueueUrl", value=self.work_queue.queue_url)
         CfnOutput(self, "WorkerLogGroupName", value=worker_logs.log_group_name)
+        CfnOutput(self, "JobsTableName", value=self.jobs_table.table_name)
