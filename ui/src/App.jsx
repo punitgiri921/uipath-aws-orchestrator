@@ -1,5 +1,8 @@
-import { useCallback, useEffect, useState } from "react";
-import { callApi } from "./api.js";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { callApi, uploadInput } from "./api.js";
+import InputFile from "./InputFile.jsx";
+import LiveFlow from "./LiveFlow.jsx";
+import { useLiveFlow } from "./useLiveFlow.js";
 
 const JOB_TYPES = [
   { id: "lambda-1", name: "Lambda 1", about: "Says hello from Lambda 1" },
@@ -10,6 +13,7 @@ const JOB_TYPES = [
 ];
 const REFRESH_MS = 5000;
 const KEY_NAME = "orchestrator.pageKey";
+const SAMPLE_ONLY = { files: ["orders.xlsx"], default: "orders.xlsx" };
 
 function jobName(message) {
   const type = JOB_TYPES.find(({ id }) => message === `job:${id}`);
@@ -48,14 +52,15 @@ function KeyForm({ onSave, error }) {
   );
 }
 
-function RunForm({ onRun, busy }) {
+function RunForm({ onRun, busy, inputs, onUpload }) {
   const [type, setType] = useState(JOB_TYPES[0].id);
+  const [file, setFile] = useState(inputs.default);
   return (
     <form
       className="card"
       onSubmit={(event) => {
         event.preventDefault();
-        onRun(type);
+        onRun(type, file);
       }}
     >
       <h2>Run a job</h2>
@@ -76,6 +81,12 @@ function RunForm({ onRun, busy }) {
           </label>
         ))}
       </fieldset>
+      <InputFile
+        inputs={inputs}
+        value={file}
+        onChange={setFile}
+        onUpload={async (chosen, name) => setFile(await onUpload(chosen, name))}
+      />
       <button disabled={busy}>Run job</button>
     </form>
   );
@@ -95,7 +106,7 @@ function DeadLetters({ jobs, onRetry, busy }) {
                 {job.error} · {new Date(job.updated_at).toLocaleString()}
               </span>
             </div>
-            <button className="secondary" disabled={busy} onClick={() => onRetry(job.job_id)}>
+            <button className="secondary" disabled={busy} onClick={() => onRetry(job)}>
               Retry
             </button>
           </li>
@@ -119,9 +130,14 @@ function Downloads({ files }) {
 }
 
 function JobsList({ jobs }) {
+  const [open, setOpen] = useState(true);
   return (
-    <section className="card wide">
-      <h2>Jobs</h2>
+    <details
+      className="card wide"
+      open={open}
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+    >
+      <summary><h2>Jobs ({jobs.length})</h2></summary>
       {jobs.length === 0 ? (
         <p className="muted">No jobs yet.</p>
       ) : (
@@ -139,7 +155,12 @@ function JobsList({ jobs }) {
             <tbody>
               {jobs.map((job) => (
                 <tr key={job.job_id}>
-                  <td>{jobName(job.message)}</td>
+                  <td>
+                    {jobName(job.message)}
+                    {job.input_key && (
+                      <div className="muted">Input: {job.input_key.replace("input/", "")}</div>
+                    )}
+                  </td>
                   <td>
                     <span className={`status ${job.status.replace(" ", "-")}`}>{job.status}</span>
                   </td>
@@ -152,7 +173,7 @@ function JobsList({ jobs }) {
           </table>
         </div>
       )}
-    </section>
+    </details>
   );
 }
 
@@ -162,6 +183,8 @@ export default function App() {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
+  const [inputs, setInputs] = useState(SAMPLE_ONLY);
+  const flowHeading = useRef(null);
 
   const saveKey = (key) => {
     localStorage.setItem(KEY_NAME, key);
@@ -185,14 +208,37 @@ export default function App() {
     [forgetKey],
   );
 
+  const refreshRef = useRef(() => {});
+  const flow = useLiveFlow(pageKey, {
+    onFinished: () => refreshRef.current(),
+    onKeyRefused: showError,
+  });
+  const { followRunning } = flow;
+
   const refresh = useCallback(async () => {
     try {
-      setData(await callApi(pageKey, "jobs"));
+      const answer = await callApi(pageKey, "jobs");
+      setData(answer);
+      followRunning(answer.jobs);
       setError("");
     } catch (problem) {
       showError(problem);
     }
+  }, [pageKey, showError, followRunning]);
+  refreshRef.current = refresh;
+
+  const loadInputs = useCallback(async () => {
+    try {
+      setInputs(await callApi(pageKey, "inputs"));
+    } catch (problem) {
+      if (problem.status === 403) showError(problem);
+      else setNotice(`Couldn't list the input files: ${problem.message}`);
+    }
   }, [pageKey, showError]);
+
+  useEffect(() => {
+    if (pageKey) loadInputs();
+  }, [pageKey, loadInputs]);
 
   useEffect(() => {
     if (!pageKey) return;
@@ -208,12 +254,22 @@ export default function App() {
     };
   }, [pageKey, refresh]);
 
-  const send = async (path, body, done) => {
+  const upload = async (file, name) => {
+    await uploadInput(pageKey, file, name);
+    await loadInputs();
+    return name;
+  };
+
+  const send = async (path, body, message, done) => {
     setBusy(true);
     setNotice("");
     try {
-      await callApi(pageKey, path, body);
+      const { job_id: id } = await callApi(pageKey, path, body);
       setNotice(done);
+      flow.follow({ id, message, replaces: body.job_id }); // only a retry sends a job_id
+      const calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
+      flowHeading.current?.focus({ preventScroll: true });
+      flowHeading.current?.scrollIntoView({ behavior: calm ? "auto" : "smooth" });
       await refresh();
     } catch (problem) {
       if (problem.status === 403) forgetKey(problem.message);
@@ -236,17 +292,34 @@ export default function App() {
       <div className="grid">
         <RunForm
           busy={busy}
-          onRun={(type) => send("run", { job_type: type }, "Job added to the work queue.")}
+          inputs={inputs}
+          onUpload={upload}
+          onRun={(type, file) =>
+            send(
+              "run",
+              { job_type: type, input_file: file },
+              `job:${type}`,
+              "Job added to the work queue.",
+            )
+          }
         />
         {data ? (
           <DeadLetters
             jobs={data.dead_letters}
             busy={busy}
-            onRetry={(id) => send("retry", { job_id: id }, "Job moved back to the work queue.")}
+            onRetry={(job) =>
+              send(
+                "retry",
+                { job_id: job.job_id },
+                job.message,
+                "Job moved back to the work queue.",
+              )
+            }
           />
         ) : (
           <p className="muted">Loading jobs…</p>
         )}
+        <LiveFlow flow={flow} jobName={jobName} headingRef={flowHeading} />
         {data && <JobsList jobs={data.jobs} />}
       </div>
     </main>

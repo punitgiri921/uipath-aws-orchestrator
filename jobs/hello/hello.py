@@ -1,4 +1,4 @@
-"""Lambda 1 and Lambda 2: say hello, and show that the orders file can be read.
+"""Lambda 1 and Lambda 2: say hello, and show that the input file can be read.
 
 Both functions run this same file. LAMBDA_NAME tells each one who it is.
 """
@@ -16,11 +16,12 @@ s3 = boto3.client("s3")
 
 def handler(job, context):
     bucket = os.environ["DATA_BUCKET"]
-    orders = s3.get_object(Bucket=bucket, Key=os.environ["INPUT_KEY"])["Body"].read()
+    key = job.get("input_key") or os.environ["INPUT_KEY"]
+    orders = s3.get_object(Bucket=bucket, Key=key)["Body"].read()
 
     greeting = (
         f"Hello from {os.environ['LAMBDA_NAME']}. "
-        f"I read the orders file ({len(orders)} bytes)."
+        f"I read {key} ({len(orders)} bytes)."
     )
     logger.info("Job %s: %s", job["job_id"], greeting)
 

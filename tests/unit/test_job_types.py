@@ -1,6 +1,7 @@
 """The five V2 job types: the workflow's branches, the AWS parts and the job code."""
 
 import io
+import re
 from fnmatch import fnmatchcase
 
 import pandas as pd
@@ -8,7 +9,13 @@ import pytest
 from aws_cdk.assertions import Match, Template
 from openpyxl import load_workbook
 
-from aws_orchestrator_project.jobs import INPUT_KEY, JOB_TYPES, JOBS_DIR, ROOT
+from aws_orchestrator_project.jobs import (
+    INPUT_KEY,
+    INPUT_KEY_PATTERN,
+    JOB_TYPES,
+    JOBS_DIR,
+    ROOT,
+)
 from tests.unit.conftest import allowed_actions, only_id
 
 ORDERS_FILE = ROOT / "sample_data" / "orders.xlsx"
@@ -94,7 +101,10 @@ def test_workflow_waits_for_the_fargate_task(steps: dict) -> None:
     assert run["Resource"].endswith(":states:::ecs:runTask.sync")
     assert run["TimeoutSeconds"] == 600
     [container] = run["Parameters"]["Overrides"]["ContainerOverrides"]
-    assert container["Environment"] == [{"Name": "JOB_ID", "Value.$": "$.job_id"}]
+    assert container["Environment"] == [
+        {"Name": "JOB_ID", "Value.$": "$.job_id"},
+        {"Name": "INPUT_KEY", "Value.$": "$.input_key"},
+    ]
 
 
 def test_workflow_waits_for_the_ec2_command(steps: dict) -> None:
@@ -191,6 +201,47 @@ def test_pivot_command_saves_to_the_jobs_own_folder(template: Template) -> None:
     assert "/outputs/{{ JobId }}/pivot-summary.xlsx" in str(commands[-1])
 
 
+def test_pivot_command_reads_the_chosen_file(template: Template, steps: dict) -> None:
+    assert steps["Send EC2 command"]["Parameters"]["Parameters"] == {
+        "JobId.$": "States.Array($.job_id)",
+        "InputKey.$": "States.Array($.input_key)",
+    }
+    document = template.find_resources("AWS::SSM::Document").popitem()[1]
+    content = document["Properties"]["Content"]
+    assert content["parameters"]["InputKey"] == {
+        "type": "String",
+        "default": INPUT_KEY,
+        "allowedPattern": INPUT_KEY_PATTERN,
+    }
+    commands = str(content["mainSteps"][0]["inputs"]["runCommand"])
+    assert '/{{ InputKey }}" "$work/orders.xlsx"' in commands
+
+
+@pytest.mark.parametrize(
+    "key, allowed",
+    [
+        (INPUT_KEY, True),
+        ("input/My orders (2)_v1.xlsx", True),
+        ("input/$(reboot).xlsx", False),
+        ("input/`id`.xlsx", False),
+        ('input/a";id;".xlsx', False),
+        ("input/a\\b.xlsx", False),
+        ("input/../outputs/a.xlsx", False),
+        ("outputs/a.xlsx", False),
+        ("input/a.csv", False),
+    ],
+)
+def test_ec2_only_accepts_file_names_that_are_safe_in_a_shell(key, allowed) -> None:
+    assert bool(re.search(INPUT_KEY_PATTERN, key)) == allowed
+
+
+def test_a_deploy_keeps_the_uploaded_files(template: Template) -> None:
+    template.has_resource_properties(
+        "Custom::CDKBucketDeployment",
+        {"DestinationBucketKeyPrefix": "input", "Prune": False},
+    )
+
+
 def test_fargate_task_is_small(template: Template) -> None:
     template.has_resource_properties(
         "AWS::ECS::TaskDefinition",
@@ -247,6 +298,14 @@ def test_hello_reads_the_orders_and_saves_a_greeting(load, orders, name) -> None
     saved = hello.s3.put_object.call_args.kwargs
     assert saved["Key"] == "outputs/abc/hello.txt"
     assert saved["Body"].decode().startswith(f"Hello from {name}. ")
+
+
+@pytest.mark.parametrize("path", ["hello/hello.py", "format_orders/format_orders.py"])
+def test_lambdas_read_the_chosen_file(load, orders, path) -> None:
+    module = lambda_module(load, path, orders)
+    job = {"job_id": "abc", "message": "job:x", "input_key": "input/mine.xlsx"}
+    module.handler(job, None)
+    module.s3.get_object.assert_called_once_with(Bucket="data", Key="input/mine.xlsx")
 
 
 def test_format_orders_keeps_the_data_and_adds_the_format(load, orders) -> None:

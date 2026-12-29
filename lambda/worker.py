@@ -24,6 +24,10 @@ def save_job(job, status, error=None):
         "status": status,
         "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
+    # The workflow saved these on the row. Replacing the row must not lose them.
+    for name in ("execution_id", "input_key"):
+        if name in job:
+            item[name] = job[name]
     if error is not None:
         item["error"] = str(error)
     jobs_table.put_item(Item=item)

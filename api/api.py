@@ -1,8 +1,9 @@
-"""The web page's API: run a job, list the jobs and their files, retry a failed job."""
+"""The web page's API: run and retry jobs, list them, follow them, and take input files."""
 
 import json
 import logging
 import os
+import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
@@ -13,10 +14,13 @@ from boto3.dynamodb.conditions import Attr
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
+from flow import flow_from_history, flow_from_row
+
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
 sqs = boto3.client("sqs")
+stepfunctions = boto3.client("stepfunctions")
 jobs_table = boto3.resource("dynamodb").Table(os.environ["JOBS_TABLE_NAME"])
 # A download link only works at the address it was signed for. S3's default
 # address can redirect to the bucket's region, so use the region's own address.
@@ -35,7 +39,16 @@ NEWEST_JOBS = 50
 DEAD_LETTER_DAYS = 14  # DeadLetterQueue deletes messages after this long
 HOLD_SECONDS = 60  # how long messages stay hidden while retry looks through them
 MAX_LOOKS = 15
-LINK_SECONDS = 5 * 60  # how long a download link works
+LINK_SECONDS = 5 * 60  # how long a download or upload link works
+MAX_FLOWS = 10  # jobs that one /flow request can follow
+
+INPUT_FOLDER = "input/"
+DEFAULT_INPUT = "orders.xlsx"
+MAX_UPLOAD_BYTES = 5 * 1024 * 1024
+# These names are safe in the EC2 job's shell command. PivotDocument in jobs.py
+# checks the same pattern.
+INPUT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._()-]{0,99}\.xlsx")
+XLSX_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 
 class ApiError(Exception):
@@ -58,9 +71,17 @@ def read_body(event):
     return body
 
 
-def start_job(message):
+def start_job(message, input_key=None):
     """Put a job on WorkQueue and show it in the jobs list straight away."""
-    job_id = sqs.send_message(QueueUrl=WORK_QUEUE_URL, MessageBody=message)["MessageId"]
+    # The file goes beside the message as a label, so the text stays "job:<type>".
+    label = {
+        "MessageAttributes": {
+            "input_key": {"DataType": "String", "StringValue": input_key}
+        }
+    }
+    job_id = sqs.send_message(
+        QueueUrl=WORK_QUEUE_URL, MessageBody=message, **(label if input_key else {})
+    )["MessageId"]
     try:
         jobs_table.put_item(
             Item={
@@ -68,8 +89,9 @@ def start_job(message):
                 "message": message,
                 "status": "in progress",
                 "updated_at": now().isoformat(timespec="seconds"),
+                **({"input_key": input_key} if input_key else {}),
             },
-            # A quick job may have saved its result already. Don't overwrite it.
+            # The workflow may have saved this row already. Don't overwrite it.
             ConditionExpression=Attr("job_id").not_exists(),
         )
     except ClientError as error:
@@ -78,11 +100,66 @@ def start_job(message):
     return job_id
 
 
+def check_input_name(name):
+    if not isinstance(name, str) or not INPUT_NAME.fullmatch(name):
+        raise ApiError(
+            400,
+            "The input must be an .xlsx file. Its name can use English letters, "
+            "numbers, spaces and . _ - ( ), up to 100 characters before .xlsx.",
+        )
+    return name
+
+
 def run(event):
-    job_type = read_body(event).get("job_type")
+    body = read_body(event)
+    job_type = body.get("job_type")
     if job_type not in JOB_TYPES:
         raise ApiError(400, f"job_type must be one of: {', '.join(JOB_TYPES)}")
-    return 202, {"job_id": start_job(f"job:{job_type}")}
+    key = INPUT_FOLDER + check_input_name(body.get("input_file", DEFAULT_INPUT))
+    if key not in list_keys(key):
+        raise ApiError(404, "That input file isn't in the input folder.")
+    return 202, {"job_id": start_job(f"job:{job_type}", key)}
+
+
+def list_keys(prefix):
+    pages = s3.get_paginator("list_objects_v2").paginate(
+        Bucket=DATA_BUCKET, Prefix=prefix
+    )
+    return [
+        item["Key"]
+        for page in pages
+        for item in page.get("Contents", [])
+        if not item["Key"].endswith("/")  # a folder made in the S3 console
+    ]
+
+
+def list_inputs(event):
+    """List the files a job can read: the ones check_input_name accepts."""
+    names = [key.removeprefix(INPUT_FOLDER) for key in list_keys(INPUT_FOLDER)]
+    return 200, {
+        "files": [name for name in names if INPUT_NAME.fullmatch(name)],
+        "default": DEFAULT_INPUT,
+    }
+
+
+def upload_link(event):
+    """Return a short-lived form that can upload one .xlsx file, under one name."""
+    name = check_input_name(read_body(event).get("name"))
+    if name.lower() == DEFAULT_INPUT:
+        raise ApiError(
+            400, f"{DEFAULT_INPUT} is the sample file. Rename your file, then upload it."
+        )
+    form = s3.generate_presigned_post(
+        Bucket=DATA_BUCKET,
+        Key=INPUT_FOLDER + name,
+        Fields={"Content-Type": XLSX_TYPE},
+        Conditions=[
+            {"Content-Type": XLSX_TYPE},
+            ["content-length-range", 1, MAX_UPLOAD_BYTES],
+        ],
+        ExpiresIn=LINK_SECONDS,
+    )
+    return 200, {"url": form["url"], "fields": form["fields"], "name": name}
 
 
 @lru_cache(maxsize=500)
@@ -92,15 +169,7 @@ def output_keys(folder):
     The page asks every few seconds, and a finished job's files don't change,
     so each folder is only looked up once while this Lambda stays warm.
     """
-    pages = s3.get_paginator("list_objects_v2").paginate(
-        Bucket=DATA_BUCKET, Prefix=folder
-    )
-    return [
-        item["Key"]
-        for page in pages
-        for item in page.get("Contents", [])
-        if not item["Key"].endswith("/")  # a folder made in the S3 console
-    ]
+    return list_keys(folder)
 
 
 def download_link(key):
@@ -139,6 +208,11 @@ def list_jobs(event):
         rows += page["Items"]
         if "LastEvaluatedKey" not in page:
             break
+    # The page has no use for execution IDs, and they contain the AWS account ID.
+    rows = [
+        {name: value for name, value in row.items() if name != "execution_id"}
+        for row in rows
+    ]
     rows.sort(key=lambda row: row["updated_at"], reverse=True)
 
     newest = rows[:NEWEST_JOBS]
@@ -153,6 +227,45 @@ def list_jobs(event):
             if row["status"] == "failed" and row["updated_at"] > oldest
         ],
     }
+
+
+def job_flow(job):
+    """Return the stages one job has been through, and whether it's still moving."""
+    trail, active = flow_from_row(job)
+    if job.get("execution_id"):
+        pages = stepfunctions.get_paginator("get_execution_history").paginate(
+            executionArn=job["execution_id"],
+            includeExecutionData=False,
+            PaginationConfig={"PageSize": 1000},
+        )
+        try:
+            events = [event for page in pages for event in page["events"]]
+            trail, active = flow_from_history(job, events)
+        except ClientError as error:
+            # AWS deletes histories after 90 days. The row still has the result.
+            if error.response["Error"]["Code"] != "ExecutionDoesNotExist":
+                raise
+    return {
+        "job_id": job["job_id"],
+        "message": job["message"],
+        "trail": trail,
+        "active": active,
+        "error": None if active else job.get("error"),
+    }
+
+
+def flow(event):
+    """Follow several jobs with one request. Job IDs only: never an execution ID."""
+    asked = (event.get("queryStringParameters") or {}).get("job_ids") or ""
+    job_ids = list(dict.fromkeys(filter(None, asked.split(","))))
+    if not 1 <= len(job_ids) <= MAX_FLOWS:
+        raise ApiError(400, f"job_ids must have 1 to {MAX_FLOWS} job IDs.")
+    rows = [
+        jobs_table.get_item(Key={"job_id": job_id}, ConsistentRead=True).get("Item")
+        for job_id in job_ids
+    ]
+    with ThreadPoolExecutor(max_workers=MAX_FLOWS) as pool:
+        return 200, {"jobs": list(pool.map(job_flow, filter(None, rows)))}
 
 
 def is_for_job(message, job):
@@ -177,7 +290,7 @@ def take_dead_letter(job):
                 MaxNumberOfMessages=10,
                 VisibilityTimeout=HOLD_SECONDS,
                 WaitTimeSeconds=1,
-                MessageAttributeNames=["job_id"],
+                MessageAttributeNames=["job_id", "input_key"],
             ).get("Messages", [])
             if not messages:
                 break
@@ -218,7 +331,8 @@ def retry(event):
         )
 
     # Send first, then delete: if this stops halfway, the job is never lost.
-    new_job_id = start_job(message["Body"])
+    input_key = message.get("MessageAttributes", {}).get("input_key", {})
+    new_job_id = start_job(message["Body"], input_key.get("StringValue"))
     sqs.delete_message(
         QueueUrl=DEAD_LETTER_QUEUE_URL, ReceiptHandle=message["ReceiptHandle"]
     )
@@ -235,6 +349,9 @@ ROUTES = {
     ("POST", "/run"): run,
     ("GET", "/jobs"): list_jobs,
     ("POST", "/retry"): retry,
+    ("GET", "/flow"): flow,
+    ("GET", "/inputs"): list_inputs,
+    ("POST", "/inputs"): upload_link,
 }
 
 

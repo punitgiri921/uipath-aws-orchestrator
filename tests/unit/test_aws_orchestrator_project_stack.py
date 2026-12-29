@@ -102,8 +102,9 @@ def test_workflow_passes_the_job_to_the_worker(template: Template, steps: dict) 
     assert steps["Read job"]["Parameters"] == {
         "job_id.$": "$[0].messageId",
         "message.$": "$[0].body",
+        "record.$": "$[0]",
     }
-    assert steps["Read job"]["Next"] == "Choose job type"
+    assert steps["Read job"]["Next"] == "Input file chosen?"
     assert steps["Run worker"]["Parameters"] == {
         "FunctionName": worker_id,
         "Payload.$": "$",
@@ -131,7 +132,8 @@ def test_failed_job_goes_to_dead_letter_queue_and_is_marked_failed(
         "QueueUrl": dead_letter_queue_id,
         "MessageBody.$": "$.message",
         "MessageAttributes": {
-            "job_id": {"DataType": "String", "StringValue.$": "$.job_id"}
+            "job_id": {"DataType": "String", "StringValue.$": "$.job_id"},
+            "input_key": {"DataType": "String", "StringValue.$": "$.input_key"},
         },
     }
     assert send["ResultPath"] == "$.dead_letter"  # keeps the job's details
@@ -222,3 +224,54 @@ def test_worker_saves_failed_job_then_raises(worker) -> None:
         "status": "failed",
         "error": "Failing on purpose",
     }
+
+
+def test_worker_keeps_what_the_workflow_saved_on_the_row(worker) -> None:
+    job = {"job_id": "1", "message": "hello", "execution_id": "arn", "input_key": "k"}
+    worker.handler(job, None)
+
+    [row] = saved_rows(worker)
+    assert row["execution_id"] == "arn" and row["input_key"] == "k"
+
+
+def test_workflow_saves_its_execution_id_before_the_job_runs(steps: dict) -> None:
+    save = steps["Save execution ID"]
+    assert save["Parameters"]["Key"] == {"job_id": {"S.$": "$.job_id"}}
+    values = save["Parameters"]["ExpressionAttributeValues"]
+    # This can be the row's first write, so it needs all the jobs list shows.
+    assert values == {
+        ":message": {"S.$": "$.message"},
+        ":in_progress": {"S": "in progress"},
+        ":now": {"S.$": "$$.State.EnteredTime"},
+        ":input_key": {"S.$": "$.input_key"},
+        ":execution_id": {"S.$": "$.execution_id"},
+    }
+    assert save["ResultPath"] is None  # keeps the job's details
+    assert save["Next"] == "Choose job type"
+
+
+def test_job_still_runs_if_its_execution_id_cannot_be_saved(steps: dict) -> None:
+    [catch] = steps["Save execution ID"]["Catch"]
+    assert catch["ErrorEquals"] == ["States.ALL"]
+    assert catch["ResultPath"] is None
+    assert catch["Next"] == "Choose job type"
+
+
+def test_workflow_uses_the_chosen_file_or_the_sample(steps: dict) -> None:
+    label = "$.record.messageAttributes.input_key.stringValue"
+    choice = steps["Input file chosen?"]
+    assert choice["Choices"] == [
+        {"Variable": label, "IsPresent": True, "Next": "Use chosen file"}
+    ]
+    assert choice["Default"] == "Use default file"
+    for step, key in (
+        ("Use chosen file", {"input_key.$": label}),
+        ("Use default file", {"input_key": "input/orders.xlsx"}),
+    ):
+        assert steps[step]["Parameters"] == {
+            "job_id.$": "$.job_id",
+            "message.$": "$.message",
+            "execution_id.$": "$$.Execution.Id",
+            **key,
+        }
+        assert steps[step]["Next"] == "Save execution ID"

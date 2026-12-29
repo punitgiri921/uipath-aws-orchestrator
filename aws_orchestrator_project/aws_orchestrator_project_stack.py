@@ -13,7 +13,7 @@ from aws_cdk import aws_stepfunctions as sfn
 from aws_cdk import aws_stepfunctions_tasks as tasks
 from constructs import Construct
 
-from aws_orchestrator_project.jobs import JOB_PREFIX, JobTypes
+from aws_orchestrator_project.jobs import INPUT_KEY, JOB_PREFIX, JobTypes
 from aws_orchestrator_project.web import WebApp
 
 LAMBDA_DIR = Path(__file__).resolve().parent.parent / "lambda"
@@ -82,8 +82,66 @@ class AwsOrchestratorProjectStack(Stack):
             parameters={
                 "job_id": sfn.JsonPath.string_at("$[0].messageId"),
                 "message": sfn.JsonPath.string_at("$[0].body"),
+                "record": sfn.JsonPath.object_at("$[0]"),
             },
         )
+
+        # Messages from the page have a label that names the input file. Others,
+        # such as the scheduled one, don't, so they get the sample file.
+        chosen_key = "$.record.messageAttributes.input_key.stringValue"
+
+        def use_file(step: str, input_key: str) -> sfn.Pass:
+            return sfn.Pass(
+                self,
+                step,
+                parameters={
+                    "job_id": sfn.JsonPath.string_at("$.job_id"),
+                    "message": sfn.JsonPath.string_at("$.message"),
+                    "input_key": input_key,
+                    "execution_id": sfn.JsonPath.string_at("$$.Execution.Id"),
+                },
+            )
+
+        # Lets the page find this execution's history. This can be the first write
+        # to the row, so it saves everything the jobs list needs.
+        save_execution = tasks.DynamoUpdateItem(
+            self,
+            "Save execution ID",
+            table=self.jobs_table,
+            key={
+                "job_id": tasks.DynamoAttributeValue.from_string(
+                    sfn.JsonPath.string_at("$.job_id")
+                )
+            },
+            update_expression=(
+                "SET #message = :message, #status = :in_progress, #updated_at = :now, "
+                "#input_key = :input_key, #execution_id = :execution_id"
+            ),
+            expression_attribute_names={
+                "#message": "message",
+                "#status": "status",
+                "#updated_at": "updated_at",
+                "#input_key": "input_key",
+                "#execution_id": "execution_id",
+            },
+            expression_attribute_values={
+                ":message": tasks.DynamoAttributeValue.from_string(
+                    sfn.JsonPath.string_at("$.message")
+                ),
+                ":in_progress": tasks.DynamoAttributeValue.from_string("in progress"),
+                ":now": tasks.DynamoAttributeValue.from_string(
+                    sfn.JsonPath.string_at("$$.State.EnteredTime")
+                ),
+                ":input_key": tasks.DynamoAttributeValue.from_string(
+                    sfn.JsonPath.string_at("$.input_key")
+                ),
+                ":execution_id": tasks.DynamoAttributeValue.from_string(
+                    sfn.JsonPath.string_at("$.execution_id")
+                ),
+            },
+            result_path=sfn.JsonPath.DISCARD,
+        )
+        save_execution.add_retry()
 
         run_worker = tasks.LambdaInvoke(
             self,
@@ -110,7 +168,11 @@ class AwsOrchestratorProjectStack(Stack):
                     "QueueUrl": dead_letter_queue.queue_url,
                     "MessageBody.$": "$.message",
                     "MessageAttributes": {
-                        "job_id": {"DataType": "String", "StringValue.$": "$.job_id"}
+                        "job_id": {"DataType": "String", "StringValue.$": "$.job_id"},
+                        "input_key": {
+                            "DataType": "String",
+                            "StringValue.$": "$.input_key",
+                        },
                     },
                 },
                 # Keep the job's details for the next step.
@@ -224,11 +286,25 @@ class AwsOrchestratorProjectStack(Stack):
         )
         choose_type.otherwise(run_worker.next(job_done))
 
+        # The live view is a nice extra, so the job carries on if this step fails.
+        save_execution.add_catch(choose_type, result_path=sfn.JsonPath.DISCARD)
+        save_execution.next(choose_type)
+        choose_file = (
+            sfn.Choice(self, "Input file chosen?")
+            .when(
+                sfn.Condition.is_present(chosen_key),
+                use_file("Use chosen file", sfn.JsonPath.string_at(chosen_key)).next(
+                    save_execution
+                ),
+            )
+            .otherwise(use_file("Use default file", INPUT_KEY).next(save_execution))
+        )
+
         self.workflow = sfn.StateMachine(
             self,
             "JobWorkflow",
             definition_body=sfn.DefinitionBody.from_chainable(
-                read_job.next(choose_type)
+                read_job.next(choose_file)
             ),
         )
         dead_letter_queue.grant_send_messages(self.workflow)
@@ -284,6 +360,7 @@ class AwsOrchestratorProjectStack(Stack):
             dead_letter_queue=dead_letter_queue,
             jobs_table=self.jobs_table,
             data_bucket=self.job_types.bucket,
+            workflow=self.workflow,
         )
 
         CfnOutput(self, "WorkQueueUrl", value=self.work_queue.queue_url)

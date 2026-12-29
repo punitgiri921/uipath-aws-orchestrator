@@ -10,6 +10,7 @@ from aws_cdk import aws_lambda as lambda_
 from aws_cdk import aws_s3 as s3
 from aws_cdk import aws_s3_deployment as s3_deployment
 from aws_cdk import aws_sqs as sqs
+from aws_cdk import aws_stepfunctions as sfn
 from constructs import Construct
 
 from aws_orchestrator_project.jobs import JOB_TYPES, JUNK, ROOT, one_week_logs
@@ -28,6 +29,7 @@ class WebApp(Construct):
         dead_letter_queue: sqs.IQueue,
         jobs_table: dynamodb.ITable,
         data_bucket: s3.IBucket,
+        workflow: sfn.StateMachine,
     ) -> None:
         super().__init__(scope, construct_id)
 
@@ -57,13 +59,15 @@ class WebApp(Construct):
             "dynamodb:PutItem",
             "dynamodb:UpdateItem",
         )
-        # A download link can only do what this function can do. So the function
-        # can list and read job outputs, and nothing else in the bucket.
+        # Lets the page follow a job. This covers this workflow's executions only.
+        workflow.grant_execution(function, "states:GetExecutionHistory")
+        # A link can only do what this function can do. So the function can list and
+        # read job outputs, list and add .xlsx input files, and nothing else.
         function.add_to_role_policy(
             iam.PolicyStatement(
                 actions=["s3:ListBucket"],
                 resources=[data_bucket.bucket_arn],
-                conditions={"StringLike": {"s3:prefix": "outputs/*"}},
+                conditions={"StringLike": {"s3:prefix": ["outputs/*", "input/*"]}},
             )
         )
         function.add_to_role_policy(
@@ -72,21 +76,35 @@ class WebApp(Construct):
                 resources=[data_bucket.arn_for_objects("outputs/*")],
             )
         )
+        function.add_to_role_policy(
+            iam.PolicyStatement(
+                actions=["s3:PutObject"],
+                resources=[data_bucket.arn_for_objects("input/*.xlsx")],
+            )
+        )
 
         # The page is public, and each job costs a little. So every route needs
         # a key, which AWS makes. It is never in the code or in the page.
         api = apigateway.RestApi(
             self,
             "Api",
-            description="Run, list and retry orchestrator jobs",
+            description="Run, list, follow and retry orchestrator jobs",
             endpoint_types=[apigateway.EndpointType.REGIONAL],
             cloud_watch_role=False,
             deploy_options=apigateway.StageOptions(stage_name=API_STAGE),
             default_integration=apigateway.LambdaIntegration(function),
             default_method_options=apigateway.MethodOptions(api_key_required=True),
         )
-        for method, path in (("POST", "run"), ("GET", "jobs"), ("POST", "retry")):
-            api.root.add_resource(path).add_method(method)
+        for path, methods in {
+            "run": ["POST"],
+            "jobs": ["GET"],
+            "retry": ["POST"],
+            "flow": ["GET"],
+            "inputs": ["GET", "POST"],
+        }.items():
+            resource = api.root.add_resource(path)
+            for method in methods:
+                resource.add_method(method)
 
         page_key = api.add_api_key("PageKey")
         plan = api.add_usage_plan(

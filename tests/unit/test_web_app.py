@@ -1,13 +1,15 @@
 """The web page and its API: the AWS parts, and the API code with fake queues."""
 
+import importlib.util
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
 from aws_cdk.assertions import Match, Template
 
-from aws_orchestrator_project.jobs import JOB_TYPES, ROOT
+from aws_orchestrator_project.jobs import INPUT_KEY_PATTERN, JOB_TYPES, ROOT
 from tests.unit.conftest import allowed_actions
 
 # --- The AWS parts ---
@@ -22,7 +24,7 @@ def data_bucket_id(template: Template) -> str:
     return bucket
 
 
-def test_api_has_three_routes_that_all_need_the_key(template: Template) -> None:
+def test_every_api_route_needs_the_key(template: Template) -> None:
     paths = {
         resource_id: resource["Properties"]["PathPart"]
         for resource_id, resource in template.find_resources(
@@ -35,7 +37,14 @@ def test_api_has_three_routes_that_all_need_the_key(template: Template) -> None:
     ]
     assert sorted(
         (method["HttpMethod"], paths[method["ResourceId"]["Ref"]]) for method in methods
-    ) == [("GET", "jobs"), ("POST", "retry"), ("POST", "run")]
+    ) == [
+        ("GET", "flow"),
+        ("GET", "inputs"),
+        ("GET", "jobs"),
+        ("POST", "inputs"),
+        ("POST", "retry"),
+        ("POST", "run"),
+    ]
     assert all(method["ApiKeyRequired"] for method in methods)
 
 
@@ -72,7 +81,7 @@ def test_cloudfront_sends_api_calls_to_api_gateway(template: Template) -> None:
     )
 
 
-def test_api_can_use_only_the_queues_the_table_and_job_outputs(template: Template) -> None:
+def test_api_can_use_only_these_services(template: Template) -> None:
     [role] = [
         role_id
         for role_id in template.find_resources("AWS::IAM::Role")
@@ -85,10 +94,26 @@ def test_api_can_use_only_the_queues_the_table_and_job_outputs(template: Templat
         "dynamodb:PutItem",
         "dynamodb:UpdateItem",
     }
-    assert {action.split(":")[0] for action in allowed} == {"dynamodb", "sqs", "s3"}
+    assert {action.split(":")[0] for action in allowed} == {
+        "dynamodb", "sqs", "s3", "states",
+    }
 
 
-def test_api_can_only_list_and_read_job_outputs(template: Template) -> None:
+def test_api_can_only_read_histories_of_this_workflow(template: Template) -> None:
+    [role] = [
+        role_id
+        for role_id in template.find_resources("AWS::IAM::Role")
+        if role_id.startswith("WebAppApiFunction")
+    ]
+    allowed = allowed_actions(template, role)
+    assert [a for a in allowed if a.startswith("states:")] == ["states:GetExecutionHistory"]
+    [resource] = allowed["states:GetExecutionHistory"]
+    text = json.dumps(resource)
+    [workflow] = template.find_resources("AWS::StepFunctions::StateMachine")
+    assert ":execution:" in text and workflow in text and text.endswith('":*"]]}')
+
+
+def test_api_can_only_read_outputs_and_add_xlsx_inputs(template: Template) -> None:
     bucket = data_bucket_id(template)
     statements = [
         statement
@@ -101,7 +126,7 @@ def test_api_can_only_list_and_read_job_outputs(template: Template) -> None:
     assert statements == [
         {
             "Action": "s3:ListBucket",
-            "Condition": {"StringLike": {"s3:prefix": "outputs/*"}},
+            "Condition": {"StringLike": {"s3:prefix": ["outputs/*", "input/*"]}},
             "Effect": "Allow",
             "Resource": bucket_arn,
         },
@@ -110,7 +135,19 @@ def test_api_can_only_list_and_read_job_outputs(template: Template) -> None:
             "Effect": "Allow",
             "Resource": {"Fn::Join": ["", [bucket_arn, "/outputs/*"]]},
         },
+        {
+            "Action": "s3:PutObject",
+            "Effect": "Allow",
+            "Resource": {"Fn::Join": ["", [bucket_arn, "/input/*.xlsx"]]},
+        },
     ]
+
+
+def test_only_the_upload_form_can_be_sent_from_another_site(template: Template) -> None:
+    bucket = template.find_resources("AWS::S3::Bucket")[data_bucket_id(template)]
+    [rule] = bucket["Properties"]["CorsConfiguration"]["CorsRules"]
+    assert rule["AllowedMethods"] == ["POST"]
+    assert rule["AllowedOrigins"] == ["https://*.cloudfront.net"]
 
 
 def test_data_bucket_stays_private(template: Template) -> None:
@@ -139,19 +176,25 @@ class FakeSqs:
         self.queues = {"work": [], "dead": []}
         self.sent = 0
 
-    def add(self, queue: str, body: str, job_id: str | None = None) -> None:
+    def add(self, queue: str, body: str, job_id=None, input_key=None) -> None:
         self.sent += 1
         message = {"Body": body, "ReceiptHandle": f"r{self.sent}", "hidden": False}
         if job_id:
             message["MessageAttributes"] = {"job_id": {"StringValue": job_id}}
+        if input_key:
+            message.setdefault("MessageAttributes", {})["input_key"] = {
+                "StringValue": input_key
+            }
         self.queues[queue].append(message)
 
-    def send_message(self, QueueUrl, MessageBody):
-        self.add(QueueUrl, MessageBody)
+    def send_message(self, QueueUrl, MessageBody, MessageAttributes=None):
+        label = (MessageAttributes or {}).get("input_key", {})
+        assert not label or label["DataType"] == "String"  # SQS insists on a type
+        self.add(QueueUrl, MessageBody, input_key=label.get("StringValue"))
         return {"MessageId": f"new-{self.sent}"}
 
     def receive_message(self, QueueUrl, MaxNumberOfMessages, **options):
-        assert options["MessageAttributeNames"] == ["job_id"]
+        assert options["MessageAttributeNames"] == ["job_id", "input_key"]
         visible = [m for m in self.queues[QueueUrl] if not m["hidden"]]
         batch = visible[:MaxNumberOfMessages]
         for message in batch:
@@ -185,7 +228,7 @@ class FakeTable:
             raise error
         self.rows[Item["job_id"]] = Item
 
-    def get_item(self, Key):
+    def get_item(self, Key, ConsistentRead=False):
         row = self.rows.get(Key["job_id"])
         return {"Item": row} if row else {}
 
@@ -208,7 +251,8 @@ class FakeS3:
     """A bucket that lists two files per page and makes pretend links."""
 
     def __init__(self) -> None:
-        self.keys = []
+        self.keys = ["input/orders.xlsx"]
+        self.forms = []
         self.lookups = []
         self.links = []
 
@@ -229,6 +273,32 @@ class FakeS3:
         self.links.append({**Params, "ExpiresIn": ExpiresIn})
         return f"https://link/{Params['Key']}?number={len(self.links)}"
 
+    def generate_presigned_post(self, **form):
+        self.forms.append(form)
+        return {"url": "https://bucket", "fields": {"key": form["Key"]}}
+
+
+class FakeStepFunctions:
+    """Execution histories, two events per page."""
+
+    def __init__(self, client_error) -> None:
+        self.histories = {}
+        self.client_error = client_error
+
+    def get_paginator(self, name):
+        assert name == "get_execution_history"
+        return SimpleNamespace(paginate=self.paginate)
+
+    def paginate(self, executionArn, includeExecutionData, PaginationConfig):
+        assert includeExecutionData is False  # the page doesn't need job data
+        if executionArn not in self.histories:
+            error = self.client_error()
+            error.response = {"Error": {"Code": "ExecutionDoesNotExist"}}
+            raise error
+        events = self.histories[executionArn]
+        for start in range(0, len(events), 2):
+            yield {"events": events[start : start + 2]}
+
 
 @pytest.fixture
 def api(load):
@@ -244,12 +314,14 @@ def api(load):
     s3_options = module.boto3.client.call_args.kwargs
     module.s3 = FakeS3()
     module.sqs = FakeSqs()
+    module.stepfunctions = FakeStepFunctions(module.ClientError)
     module.jobs_table = FakeTable(module.ClientError)
 
-    def call(method: str, path: str, body=None):
+    def call(method: str, path: str, body=None, query=None):
         event = {
             "httpMethod": method,
             "resource": path,
+            "queryStringParameters": query,
             "body": body if isinstance(body, str) else body and json.dumps(body),
         }
         answer = module.handler(event, None)
@@ -278,6 +350,7 @@ def api(load):
         s3=module.s3,
         s3_options=s3_options,
         rows=module.jobs_table.rows,
+        histories=module.stepfunctions.histories,
     )
 
 
@@ -435,3 +508,235 @@ def test_retry_explains_why_it_cannot(api, job_id, expected) -> None:
 
 def test_unknown_route_is_not_found(api) -> None:
     assert api.call("GET", "/run")[0] == 404
+
+
+# --- Input files ---
+
+
+def test_inputs_lists_the_files_a_job_can_use(api) -> None:
+    api.s3.keys += [
+        "input/", "input/mine.xlsx", "input/notes.txt", "input/old/a.xlsx", "outputs/x.xlsx",
+    ]
+    assert api.call("GET", "/inputs") == (
+        200,
+        {"files": ["orders.xlsx", "mine.xlsx"], "default": "orders.xlsx"},
+    )
+
+
+def test_upload_link_is_short_lived_and_for_one_small_xlsx_file(api) -> None:
+    status, body = api.call("POST", "/inputs", {"name": "May (1).xlsx"})
+    assert status == 200
+    assert body == {
+        "url": "https://bucket",
+        "fields": {"key": "input/May (1).xlsx"},
+        "name": "May (1).xlsx",
+    }
+    [form] = api.s3.forms
+    assert form["Bucket"] == "data" and form["Key"] == "input/May (1).xlsx"
+    assert form["ExpiresIn"] == 300
+    assert ["content-length-range", 1, 5 * 1024 * 1024] in form["Conditions"]
+    assert {"Content-Type": form["Fields"]["Content-Type"]} in form["Conditions"]
+
+
+BAD_NAMES = [
+    None, 5, "", ".xlsx", "a.csv", "a.xlsx.exe", "a.xlsx\n", "../a.xlsx", "b/a.xlsx",
+    "$(id).xlsx", 'a".xlsx', "caf\u00e9.xlsx", "a" * 101 + ".xlsx",
+]
+
+
+@pytest.mark.parametrize("name", [*BAD_NAMES, "orders.xlsx", "Orders.xlsx"])
+def test_upload_refuses_other_names_and_the_sample(api, name) -> None:
+    status, body = api.call("POST", "/inputs", {"name": name})
+    assert status == 400 and body["error"]
+    assert api.s3.forms == []
+
+
+def test_api_and_ec2_accept_the_same_names(api) -> None:
+    assert INPUT_KEY_PATTERN == f"^input/{api.module.INPUT_NAME.pattern}$"
+
+
+def test_run_sends_the_chosen_file_with_the_job(api) -> None:
+    api.s3.keys.append("input/mine.xlsx")
+    status, body = api.call(
+        "POST", "/run", {"job_type": "sales-chart", "input_file": "mine.xlsx"}
+    )
+    assert status == 202
+    [message] = api.sqs.queues["work"]
+    assert message["Body"] == "job:sales-chart"
+    assert message["MessageAttributes"]["input_key"]["StringValue"] == "input/mine.xlsx"
+    assert api.rows[body["job_id"]]["input_key"] == "input/mine.xlsx"
+
+
+def test_run_uses_the_sample_when_no_file_is_chosen(api) -> None:
+    api.call("POST", "/run", {"job_type": "lambda-1"})
+    [message] = api.sqs.queues["work"]
+    assert message["MessageAttributes"]["input_key"]["StringValue"] == "input/orders.xlsx"
+
+
+@pytest.mark.parametrize(
+    "name, expected", [*((name, 400) for name in BAD_NAMES), ("missing.xlsx", 404)]
+)
+def test_run_refuses_a_bad_or_missing_file(api, name, expected) -> None:
+    status, _ = api.call("POST", "/run", {"job_type": "lambda-1", "input_file": name})
+    assert status == expected
+    assert api.sqs.queues["work"] == []
+
+
+def test_retry_uses_the_same_file(api) -> None:
+    api.add_row("bad", "failed")
+    api.sqs.add("dead", "job:sales-chart", job_id="bad", input_key="input/mine.xlsx")
+    api.call("POST", "/retry", {"job_id": "bad"})
+    [message] = api.sqs.queues["work"]
+    assert message["MessageAttributes"]["input_key"]["StringValue"] == "input/mine.xlsx"
+
+
+# --- Live flow ---
+
+
+def entered(*names: str) -> list[dict]:
+    return [
+        {"type": "PassStateEntered", "stateEnteredEventDetails": {"name": name}}
+        for name in names
+    ]
+
+
+START = entered("Read job", "Input file chosen?", "Use chosen file", "Save execution ID")
+
+
+def follow(api, *job_ids: str) -> list[dict]:
+    status, body = api.call("GET", "/flow", query={"job_ids": ",".join(job_ids)})
+    assert status == 200
+    return body["jobs"]
+
+
+def texts(job: dict) -> list[str]:
+    return [stage["text"] for stage in job["trail"]]
+
+
+def add_execution(api, job_id: str, events: list[dict], status="in progress", **options):
+    api.add_row(job_id, status, **options)
+    api.rows[job_id]["execution_id"] = f"arn:{job_id}"
+    api.histories[f"arn:{job_id}"] = events
+
+
+def test_flow_shows_the_queue_before_there_is_an_execution(api) -> None:
+    api.add_row("new", "in progress")
+    [job] = follow(api, "new")
+    assert texts(job) == ["in WorkQueue"] and job["active"]
+
+
+def test_flow_follows_a_job_to_the_end(api) -> None:
+    events = [
+        {"type": "ExecutionStarted"},
+        *START,
+        *entered("Choose job type", "Run Fargate task"),
+        {"type": "TaskScheduled"},
+    ]
+    add_execution(api, "chart", events)
+    [job] = follow(api, "chart")
+    assert texts(job) == [
+        "in WorkQueue", "Step Functions started", "Choice: sales-chart", "Fargate task running",
+    ]
+    assert job["active"] and job["trail"][-1]["box"] == "fargate"
+
+    events += [*entered("Mark job as done", "Job done"), {"type": "ExecutionSucceeded"}]
+    [job] = follow(api, "chart")
+    assert texts(job)[-2:] == ["writing outputs", "done"]
+    assert job["trail"][-2]["arrows"] == ["fargate-bucket"]
+    assert not job["active"]
+
+
+def test_flow_shows_tries_and_the_dead_letter_queue(api) -> None:
+    events = [*START, *entered("Choose job type", "Run Lambda 1")]
+    for _ in range(3):
+        events += [{"type": "TaskScheduled"}, {"type": "TaskFailed"}]
+    events += [
+        *entered("Send to DeadLetterQueue", "Mark job as failed", "Job failed"),
+        {"type": "ExecutionFailed"},
+    ]
+    add_execution(api, "bad", events, status="failed", message="job:lambda-1")
+    api.rows["bad"]["error"] = "Oh no"
+    [job] = follow(api, "bad")
+    assert texts(job)[-3:] == [
+        "Lambda 1 running", "failed, sending to DLQ", "failed, sent to DLQ",
+    ]
+    assert job["trail"][-3]["tries"] == 3
+    assert job["error"] == "Oh no" and not job["active"]
+
+
+def test_flow_shows_the_ec2_loop_as_one_step(api) -> None:
+    loop = entered("Wait for EC2", "Check EC2 command", "EC2 command finished?") * 5
+    add_execution(
+        api, "pivot", [*START, *entered("Choose job type", "Send EC2 command"), *loop]
+    )
+    [job] = follow(api, "pivot")
+    assert texts(job)[-2:] == ["sending SSM command", "EC2 SSM command running"]
+
+
+@pytest.mark.parametrize(
+    "end, text",
+    [
+        ("ExecutionFailed", "failed, not sent to DLQ"),
+        ("ExecutionTimedOut", "timed out"),
+        ("ExecutionAborted", "stopped by hand"),
+    ],
+)
+def test_flow_is_honest_when_the_workflow_itself_stops(api, end, text) -> None:
+    add_execution(api, "odd", [*START, *entered("Send to DeadLetterQueue"), {"type": end}])
+    [job] = follow(api, "odd")
+    assert texts(job)[-1] == text and not job["active"]
+
+
+def test_flow_stops_waiting_for_a_job_that_never_starts(api) -> None:
+    api.add_row("stuck", "in progress", days_ago=0.05)
+    [job] = follow(api, "stuck")
+    assert texts(job)[-1] == "never started" and not job["active"]
+
+
+@pytest.mark.parametrize("status, text", [("done", "done"), ("failed", "failed, sent to DLQ")])
+def test_flow_uses_the_row_when_the_history_is_gone(api, status, text) -> None:
+    api.add_row("old", status)
+    api.rows["old"]["execution_id"] = "arn:deleted"
+    [job] = follow(api, "old")
+    assert texts(job)[-1] == text and not job["active"]
+
+
+def test_flow_follows_several_jobs_and_skips_unknown_ones(api) -> None:
+    api.add_row("a", "in progress")
+    api.add_row("b", "in progress")
+    assert [job["job_id"] for job in follow(api, "a", "missing", "b", "a")] == ["a", "b"]
+
+
+@pytest.mark.parametrize("query", [None, {}, {"job_ids": ","}, {"job_ids": "1,2,3,4,5,6,7,8,9,10,11"}])
+def test_flow_needs_one_to_ten_jobs(api, query) -> None:
+    assert api.call("GET", "/flow", query=query)[0] == 400
+
+
+def flow_module():
+    spec = importlib.util.spec_from_file_location("flow_map", ROOT / "api" / "flow.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_every_workflow_step_has_a_stage(steps: dict) -> None:
+    assert set(flow_module().STAGES) == set(steps)
+
+
+def test_page_map_has_every_box_and_arrow_the_api_names() -> None:
+    page = (ROOT / "ui" / "src" / "flowMap.js").read_text(encoding="utf-8")
+    ids = set(re.findall(r'id: "([^"]+)"', page))
+    flow = flow_module()
+    for box, arrows, _ in [flow.QUEUED, *flow.STAGES.values()]:
+        assert box in ids
+        for arrow in arrows:
+            workers = flow.WORKERS - {"first-worker"} if "{worker}" in arrow else [""]
+            assert {arrow.format(worker=worker) for worker in workers} <= ids
+
+
+def test_jobs_does_not_send_execution_ids_to_the_page(api) -> None:
+    add_execution(api, "running", START)
+    add_execution(api, "bad", START, status="failed")
+    _, body = api.call("GET", "/jobs")
+    assert len(body["jobs"]) == 2 and len(body["dead_letters"]) == 1
+    assert "arn:" not in json.dumps(body)

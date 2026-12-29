@@ -95,6 +95,8 @@ def load(monkeypatch: pytest.MonkeyPatch):
             monkeypatch.setitem(sys.modules, name, module)
         for name, value in environment.items():
             monkeypatch.setenv(name, value)
+        # Lambda can import the files beside the handler, so do the same here.
+        monkeypatch.syspath_prepend(path.parent)
 
         spec = importlib.util.spec_from_file_location(path.stem, path)
         module = importlib.util.module_from_spec(spec)

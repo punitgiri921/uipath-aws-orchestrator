@@ -23,7 +23,9 @@ from constructs import Construct
 
 ROOT = Path(__file__).resolve().parent.parent
 JOBS_DIR = ROOT / "jobs"
-INPUT_KEY = "input/orders.xlsx"
+INPUT_KEY = "input/orders.xlsx"  # what a job reads if no other file was chosen
+# The names that api.py accepts. They are safe inside double quotes in a shell.
+INPUT_KEY_PATTERN = r"^input/[A-Za-z0-9][A-Za-z0-9 ._()-]{0,99}\.xlsx$"
 
 # A message "job:<type>" on WorkQueue runs that type of job.
 JOB_PREFIX = "job:"
@@ -98,6 +100,16 @@ class JobTypes(Construct):
             enforce_ssl=True,
             removal_policy=RemovalPolicy.DESTROY,
             auto_delete_objects=True,
+            # Lets the page send a file with an upload link. The link is what gives
+            # permission. The page's exact address can't be used here, because the
+            # page is made after this bucket.
+            cors=[
+                s3.CorsRule(
+                    allowed_methods=[s3.HttpMethods.POST],
+                    allowed_origins=["https://*.cloudfront.net"],
+                    allowed_headers=["*"],
+                )
+            ],
         )
         s3_deployment.BucketDeployment(
             self,
@@ -107,6 +119,7 @@ class JobTypes(Construct):
             ],
             destination_bucket=self.bucket,
             destination_key_prefix="input",
+            prune=False,  # a deploy must not delete the uploaded files
         )
 
         # Public subnets only: a NAT gateway would cost more than everything else.
@@ -232,7 +245,11 @@ class JobTypes(Construct):
                     environment=[
                         tasks.TaskEnvironmentVariable(
                             name="JOB_ID", value=sfn.JsonPath.string_at("$.job_id")
-                        )
+                        ),
+                        tasks.TaskEnvironmentVariable(
+                            name="INPUT_KEY",
+                            value=sfn.JsonPath.string_at("$.input_key"),
+                        ),
                     ],
                 )
             ],
@@ -278,7 +295,12 @@ class JobTypes(Construct):
                 "schemaVersion": "2.2",
                 "description": "Build the pivot summary sheet for one job",
                 "parameters": {
-                    "JobId": {"type": "String", "allowedPattern": "^[A-Za-z0-9-]+$"}
+                    "JobId": {"type": "String", "allowedPattern": "^[A-Za-z0-9-]+$"},
+                    "InputKey": {
+                        "type": "String",
+                        "default": INPUT_KEY,
+                        "allowedPattern": INPUT_KEY_PATTERN,
+                    },
                 },
                 "mainSteps": [
                     {
@@ -301,7 +323,7 @@ class JobTypes(Construct):
                                 "work=$(mktemp -d)",
                                 "trap 'rm -rf \"$work\"' EXIT",
                                 f'aws s3 cp {script.s3_object_url} "$work/pivot_summary.py"',
-                                f'aws s3 cp {bucket_url}/{INPUT_KEY} "$work/orders.xlsx"',
+                                f'aws s3 cp "{bucket_url}/{{{{ InputKey }}}}" "$work/orders.xlsx"',
                                 '/opt/pivot/bin/python "$work/pivot_summary.py" "$work/orders.xlsx" "$work/result.xlsx"',
                                 f'aws s3 cp "$work/result.xlsx" "{bucket_url}/outputs/{{{{ JobId }}}}/pivot-summary.xlsx"',
                             ],
@@ -321,7 +343,10 @@ class JobTypes(Construct):
                 "DocumentName": document.ref,
                 "InstanceIds": [self.instance.instance_id],
                 "Parameters": {
-                    "JobId": sfn.JsonPath.array(sfn.JsonPath.string_at("$.job_id"))
+                    "JobId": sfn.JsonPath.array(sfn.JsonPath.string_at("$.job_id")),
+                    "InputKey": sfn.JsonPath.array(
+                        sfn.JsonPath.string_at("$.input_key")
+                    ),
                 },
                 "TimeoutSeconds": 60,  # give up if the instance doesn't answer
             },

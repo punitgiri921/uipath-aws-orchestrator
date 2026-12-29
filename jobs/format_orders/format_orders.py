@@ -57,7 +57,8 @@ def format_orders(source):
 
 def handler(job, context):
     bucket = os.environ["DATA_BUCKET"]
-    source = s3.get_object(Bucket=bucket, Key=os.environ["INPUT_KEY"])["Body"].read()
+    key = job.get("input_key") or os.environ["INPUT_KEY"]
+    source = s3.get_object(Bucket=bucket, Key=key)["Body"].read()
     s3.put_object(
         Bucket=bucket,
         Key=f"outputs/{job['job_id']}/orders-formatted.xlsx",

@@ -48,4 +48,29 @@ th { color: var(--muted); font-weight: 600; border-top: 0; }
 .failed { color: var(--bad); }
 .in-progress { color: var(--accent); }
 .retried { color: var(--muted); }
+.small { padding: 0.3rem 0.7rem; }
+.card-head { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
+summary { cursor: pointer; }
+summary h2 { display: inline; }
+details[open] summary { margin-bottom: 0.75rem; }
+.input-file { margin-bottom: 1rem; }
+.input-file p { margin: 0.4rem 0 0; overflow-wrap: anywhere; }
+.input-row { display: flex; gap: 0.5rem; }
+select { flex: 1; min-width: 0; padding: 0.55rem; font: inherit; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: inherit; }
+#live-flow h2 { scroll-margin-top: 2rem; }
+#live-flow h2:focus { outline: none; }
+.flow-jobs { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 0.5rem; margin-bottom: 1rem; max-height: none; }
+.flow-jobs li { display: block; border: 1px solid var(--line); border-left: 6px solid; border-radius: 8px; padding: 0.45rem 0.75rem; font-size: 0.92rem; }
+.flow-jobs li > * { display: block; }
+.flow-map { display: block; width: 100%; min-width: 860px; height: auto; }
+.flow-map marker path { fill: var(--muted); }
+.flow-box { fill: var(--muted); fill-opacity: 0.08; stroke: var(--line); stroke-width: 1.5; }
+.flow-box.lit { fill-opacity: 0.16; stroke-width: 3; }
+.flow-name, .flow-role { text-anchor: middle; fill: var(--text); }
+.flow-name { font-size: 13px; font-weight: 700; }
+.flow-role { font-size: 11px; fill: var(--muted); }
+.flow-status { font-size: 11px; font-weight: 600; fill: var(--text); }
+.flow-label { font-size: 11px; fill: var(--muted); }
+.flow-arrow { fill: none; stroke: var(--muted); stroke-width: 1.4; }
+.flow-lit-arrow { fill: none; stroke-width: 4; }
 @media (max-width: 700px) { .grid { grid-template-columns: minmax(0, 1fr); } }

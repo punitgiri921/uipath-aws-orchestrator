@@ -15,3 +15,13 @@ export async function callApi(pageKey, path, body) {
   }
   return answer;
 }
+
+// The API gives a short-lived form, then the file goes straight to S3.
+export async function uploadInput(pageKey, file, name) {
+  const { url, fields } = await callApi(pageKey, "inputs", { name });
+  const form = new FormData();
+  Object.entries(fields).forEach(([key, value]) => form.append(key, value));
+  form.append("file", file); // S3 ignores anything after the file
+  const response = await fetch(url, { method: "POST", body: form }).catch(() => null);
+  if (!response?.ok) throw new Error("S3 did not accept the file. Try the upload again.");
+}
