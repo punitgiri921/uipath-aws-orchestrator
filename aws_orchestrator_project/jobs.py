@@ -1,0 +1,386 @@
+"""The five V2 job types: what runs each one, and its steps in the workflow."""
+
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import jsii
+from aws_cdk import Aws, BundlingOptions, Duration, ILocalBundling, RemovalPolicy, Stack
+from aws_cdk import aws_ec2 as ec2
+from aws_cdk import aws_ecr_assets as ecr_assets
+from aws_cdk import aws_ecs as ecs
+from aws_cdk import aws_iam as iam
+from aws_cdk import aws_lambda as lambda_
+from aws_cdk import aws_logs as logs
+from aws_cdk import aws_s3 as s3
+from aws_cdk import aws_s3_assets as s3_assets
+from aws_cdk import aws_s3_deployment as s3_deployment
+from aws_cdk import aws_ssm as ssm
+from aws_cdk import aws_stepfunctions as sfn
+from aws_cdk import aws_stepfunctions_tasks as tasks
+from constructs import Construct
+
+ROOT = Path(__file__).resolve().parent.parent
+JOBS_DIR = ROOT / "jobs"
+INPUT_KEY = "input/orders.xlsx"
+
+# A message "job:<type>" on WorkQueue runs that type of job.
+JOB_PREFIX = "job:"
+JOB_TYPES = ["lambda-1", "lambda-2", "format-orders", "sales-chart", "pivot-summary"]
+
+# Files that Windows, Google Drive and Python add, which AWS doesn't need
+JUNK = ["desktop.ini", "**/desktop.ini", "__pycache__"]
+
+
+@jsii.implements(ILocalBundling)
+class PipBundling:
+    """Copy a Lambda's code and install its packages beside it, without Docker."""
+
+    def __init__(self, source: Path) -> None:
+        self.source = source
+
+    def try_bundle(self, output_dir: str, *args, **kwargs) -> bool:
+        subprocess.run(
+            [
+                sys.executable, "-m", "pip", "install",
+                "--quiet", "--disable-pip-version-check", "--no-compile",
+                "--only-binary=:all:",
+                "--requirement", str(self.source / "requirements.txt"),
+                "--target", output_dir,
+            ],
+            check=True,
+            stdout=sys.stderr,
+        )
+        for file in self.source.glob("*.py"):
+            shutil.copy(file, output_dir)
+        return True
+
+
+def one_week_logs(scope: Construct, construct_id: str) -> logs.LogGroup:
+    return logs.LogGroup(
+        scope,
+        construct_id,
+        retention=logs.RetentionDays.ONE_WEEK,
+        removal_policy=RemovalPolicy.DESTROY,
+    )
+
+
+def try_three_times(task) -> None:
+    task.add_retry(
+        errors=["States.ALL"],
+        max_attempts=2,
+        interval=Duration.seconds(10),
+        backoff_rate=2,
+    )
+
+
+class JobTypes(Construct):
+    """Creates the five job types and connects them to the workflow's Choice."""
+
+    def __init__(
+        self,
+        scope: Construct,
+        construct_id: str,
+        *,
+        choice: sfn.Choice,
+        on_done: sfn.IChainable,
+        on_failed: sfn.IChainable,
+    ) -> None:
+        super().__init__(scope, construct_id)
+        self.on_done = on_done
+        self.on_failed = on_failed
+
+        self.bucket = s3.Bucket(
+            self,
+            "DataBucket",
+            block_public_access=s3.BlockPublicAccess.BLOCK_ALL,
+            enforce_ssl=True,
+            removal_policy=RemovalPolicy.DESTROY,
+            auto_delete_objects=True,
+        )
+        s3_deployment.BucketDeployment(
+            self,
+            "SampleOrders",
+            sources=[
+                s3_deployment.Source.asset(str(ROOT / "sample_data"), exclude=JUNK)
+            ],
+            destination_bucket=self.bucket,
+            destination_key_prefix="input",
+        )
+
+        # Public subnets only: a NAT gateway would cost more than everything else.
+        self.vpc = ec2.Vpc(
+            self,
+            "Vpc",
+            max_azs=2,
+            nat_gateways=0,
+            subnet_configuration=[
+                ec2.SubnetConfiguration(
+                    name="Public", subnet_type=ec2.SubnetType.PUBLIC, cidr_mask=24
+                )
+            ],
+        )
+
+        starts = {
+            "lambda-1": self.lambda_job("Lambda1", "Run Lambda 1", "hello", "Lambda 1"),
+            "lambda-2": self.lambda_job("Lambda2", "Run Lambda 2", "hello", "Lambda 2"),
+            "format-orders": self.lambda_job(
+                "Lambda3", "Run Lambda 3", "format_orders", "Lambda 3"
+            ),
+            "sales-chart": self.fargate_job(),
+            "pivot-summary": self.ec2_job(),
+        }
+        assert list(starts) == JOB_TYPES
+        for job_type, start in starts.items():
+            choice.when(
+                sfn.Condition.string_equals("$.message", JOB_PREFIX + job_type), start
+            )
+
+    def allow_job_files(self, role: iam.IGrantable) -> None:
+        """Let a job read the input files and write output files, nothing more."""
+        self.bucket.grant_read(role, "input/*")
+        self.bucket.grant_put(role, "outputs/*")
+
+    def lambda_job(
+        self, construct_id: str, step: str, module: str, lambda_name: str
+    ) -> sfn.IChainable:
+        source = JOBS_DIR / module
+        if (source / "requirements.txt").exists():
+            runtime = lambda_.Runtime.PYTHON_3_13
+            code = lambda_.Code.from_asset(
+                str(source),
+                exclude=JUNK,
+                bundling=BundlingOptions(
+                    image=runtime.bundling_image, local=PipBundling(source)
+                ),
+            )
+        else:
+            code = lambda_.Code.from_asset(str(source), exclude=JUNK)
+
+        function = lambda_.Function(
+            self,
+            construct_id,
+            runtime=lambda_.Runtime.PYTHON_3_13,
+            handler=f"{module}.handler",
+            code=code,
+            timeout=Duration.seconds(30),
+            memory_size=256,
+            log_group=one_week_logs(self, f"{construct_id}Logs"),
+            environment={
+                "LAMBDA_NAME": lambda_name,
+                "DATA_BUCKET": self.bucket.bucket_name,
+                "INPUT_KEY": INPUT_KEY,
+            },
+        )
+        self.allow_job_files(function)
+
+        run = tasks.LambdaInvoke(
+            self,
+            step,
+            lambda_function=function,
+            retry_on_service_exceptions=False,
+            result_path=sfn.JsonPath.DISCARD,
+        )
+        try_three_times(run)
+        run.add_catch(self.on_failed, result_path="$.failure")
+        return run.next(self.on_done)
+
+    def fargate_job(self) -> sfn.IChainable:
+        cluster = ecs.Cluster(self, "Cluster", vpc=self.vpc)
+        task_definition = ecs.FargateTaskDefinition(
+            self,
+            "ChartTask",
+            cpu=256,
+            memory_limit_mib=1024,
+            runtime_platform=ecs.RuntimePlatform(
+                cpu_architecture=ecs.CpuArchitecture.X86_64,
+                operating_system_family=ecs.OperatingSystemFamily.LINUX,
+            ),
+        )
+        container = task_definition.add_container(
+            "Chart",
+            image=ecs.ContainerImage.from_asset(
+                str(JOBS_DIR / "sales_chart"),
+                exclude=JUNK,
+                platform=ecr_assets.Platform.LINUX_AMD64,
+            ),
+            logging=ecs.LogDrivers.aws_logs(
+                stream_prefix="chart", log_group=one_week_logs(self, "ChartLogs")
+            ),
+            environment={
+                "DATA_BUCKET": self.bucket.bucket_name,
+                "INPUT_KEY": INPUT_KEY,
+            },
+        )
+        self.allow_job_files(task_definition.task_role)
+
+        run = tasks.EcsRunTask(
+            self,
+            "Run Fargate task",
+            integration_pattern=sfn.IntegrationPattern.RUN_JOB,  # wait for it
+            cluster=cluster,
+            task_definition=task_definition,
+            launch_target=tasks.EcsFargateLaunchTarget(
+                platform_version=ecs.FargatePlatformVersion.LATEST
+            ),
+            assign_public_ip=True,
+            subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PUBLIC),
+            container_overrides=[
+                tasks.ContainerOverride(
+                    container_definition=container,
+                    environment=[
+                        tasks.TaskEnvironmentVariable(
+                            name="JOB_ID", value=sfn.JsonPath.string_at("$.job_id")
+                        )
+                    ],
+                )
+            ],
+            task_timeout=sfn.Timeout.duration(Duration.minutes(10)),
+            result_path=sfn.JsonPath.DISCARD,
+        )
+        try_three_times(run)
+        run.add_catch(self.on_failed, result_path="$.failure")
+        return run.next(self.on_done)
+
+    def ec2_job(self) -> sfn.IChainable:
+        self.instance = ec2.Instance(
+            self,
+            "PivotInstance",
+            vpc=self.vpc,
+            vpc_subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PUBLIC),
+            instance_type=ec2.InstanceType("t3.micro"),
+            machine_image=ec2.MachineImage.latest_amazon_linux2023(),
+            security_group=ec2.SecurityGroup(
+                self,
+                "PivotSecurityGroup",
+                vpc=self.vpc,
+                description="Nothing can connect in. SSM works through outbound calls.",
+            ),
+            require_imdsv2=True,
+        )
+        self.instance.role.add_managed_policy(
+            iam.ManagedPolicy.from_aws_managed_policy_name("AmazonSSMManagedInstanceCore")
+        )
+        self.allow_job_files(self.instance)
+
+        script = s3_assets.Asset(
+            self, "PivotScript", path=str(JOBS_DIR / "pivot_summary" / "pivot_summary.py")
+        )
+        script.grant_read(self.instance)
+
+        bucket_url = f"s3://{self.bucket.bucket_name}"
+        document = ssm.CfnDocument(
+            self,
+            "PivotDocument",
+            document_type="Command",
+            content={
+                "schemaVersion": "2.2",
+                "description": "Build the pivot summary sheet for one job",
+                "parameters": {
+                    "JobId": {"type": "String", "allowedPattern": "^[A-Za-z0-9-]+$"}
+                },
+                "mainSteps": [
+                    {
+                        "name": "BuildPivotSummary",
+                        "action": "aws:runShellScript",
+                        "inputs": {
+                            "timeoutSeconds": "900",
+                            "runCommand": [
+                                "set -eu",
+                                f"export AWS_DEFAULT_REGION={Aws.REGION}",
+                                "# First job only: install pandas. The lock makes other jobs wait.",
+                                "exec 9>/var/lock/pivot-setup.lock",
+                                "flock 9",
+                                "if [ ! -f /opt/pivot/ready ]; then",
+                                "  python3 -m venv /opt/pivot",
+                                "  /opt/pivot/bin/pip install --quiet pandas==2.3.3 openpyxl==3.1.5",
+                                "  touch /opt/pivot/ready",
+                                "fi",
+                                "exec 9>&-",
+                                "work=$(mktemp -d)",
+                                "trap 'rm -rf \"$work\"' EXIT",
+                                f'aws s3 cp {script.s3_object_url} "$work/pivot_summary.py"',
+                                f'aws s3 cp {bucket_url}/{INPUT_KEY} "$work/orders.xlsx"',
+                                '/opt/pivot/bin/python "$work/pivot_summary.py" "$work/orders.xlsx" "$work/result.xlsx"',
+                                f'aws s3 cp "$work/result.xlsx" "{bucket_url}/outputs/{{{{ JobId }}}}/pivot-summary.xlsx"',
+                            ],
+                        },
+                    }
+                ],
+            },
+        )
+
+        stack = Stack.of(self)
+        send = tasks.CallAwsService(
+            self,
+            "Send EC2 command",
+            service="ssm",
+            action="sendCommand",
+            parameters={
+                "DocumentName": document.ref,
+                "InstanceIds": [self.instance.instance_id],
+                "Parameters": {
+                    "JobId": sfn.JsonPath.array(sfn.JsonPath.string_at("$.job_id"))
+                },
+                "TimeoutSeconds": 60,  # give up if the instance doesn't answer
+            },
+            iam_resources=[
+                stack.format_arn(
+                    service="ssm", resource="document", resource_name=document.ref
+                ),
+                stack.format_arn(
+                    service="ec2",
+                    resource="instance",
+                    resource_name=self.instance.instance_id,
+                ),
+            ],
+            result_selector={"id": sfn.JsonPath.string_at("$.Command.CommandId")},
+            result_path="$.command",
+        )
+        try_three_times(send)
+        send.add_catch(self.on_failed, result_path="$.failure")
+
+        wait = sfn.Wait(
+            self,
+            "Wait for EC2",
+            time=sfn.WaitTime.duration(Duration.seconds(10)),
+        )
+        check = tasks.CallAwsService(
+            self,
+            "Check EC2 command",
+            service="ssm",
+            action="getCommandInvocation",
+            parameters={
+                "CommandId": sfn.JsonPath.string_at("$.command.id"),
+                "InstanceId": self.instance.instance_id,
+            },
+            iam_resources=["*"],  # AWS has no narrower choice for this action
+            result_selector={"status": sfn.JsonPath.string_at("$.Status")},
+            result_path="$.result",
+        )
+        try_three_times(check)
+        check.add_catch(self.on_failed, result_path="$.failure")
+
+        command_failed = sfn.Pass(
+            self,
+            "EC2 command failed",
+            result=sfn.Result.from_object({"Error": "Ec2CommandFailed"}),
+            result_path="$.failure",
+        )
+        status = "$.result.status"
+        finished = (
+            sfn.Choice(self, "EC2 command finished?")
+            .when(sfn.Condition.string_equals(status, "Success"), self.on_done)
+            .when(
+                sfn.Condition.or_(
+                    *[
+                        sfn.Condition.string_equals(status, value)
+                        for value in ("Pending", "InProgress", "Delayed")
+                    ]
+                ),
+                wait,
+            )
+            .otherwise(command_failed.next(self.on_failed))
+        )
+        return send.next(wait).next(check).next(finished)

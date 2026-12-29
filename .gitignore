@@ -17,3 +17,10 @@ docs/learning_tracker.html
 cdk.context.json
 desktop.ini
 iam/
+
+# Web page packages and build output
+node_modules/
+ui/dist/
+
+# Job outputs downloaded from S3
+/outputs/

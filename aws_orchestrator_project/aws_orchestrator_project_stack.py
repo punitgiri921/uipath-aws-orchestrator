@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from aws_cdk import CfnOutput, Duration, RemovalPolicy, Stack
+from aws_cdk import Aws, CfnOutput, Duration, RemovalPolicy, Stack
 from aws_cdk import aws_dynamodb as dynamodb
 from aws_cdk import aws_iam as iam
 from aws_cdk import aws_lambda as lambda_
@@ -12,6 +12,9 @@ from aws_cdk import aws_sqs as sqs
 from aws_cdk import aws_stepfunctions as sfn
 from aws_cdk import aws_stepfunctions_tasks as tasks
 from constructs import Construct
+
+from aws_orchestrator_project.jobs import JOB_PREFIX, JobTypes
+from aws_orchestrator_project.web import WebApp
 
 LAMBDA_DIR = Path(__file__).resolve().parent.parent / "lambda"
 
@@ -95,12 +98,24 @@ class AwsOrchestratorProjectStack(Stack):
             backoff_rate=2,
         )
 
-        keep_failed_job = tasks.SqsSendMessage(
+        # SqsSendMessage can't add a label (message attribute), so this step is
+        # written out. The label lets the API find the job's message to retry it.
+        keep_failed_job = sfn.CustomState(
             self,
             "Send to DeadLetterQueue",
-            queue=dead_letter_queue,
-            message_body=sfn.TaskInput.from_json_path_at("$.message"),
-            result_path=sfn.JsonPath.DISCARD,
+            state_json={
+                "Type": "Task",
+                "Resource": f"arn:{Aws.PARTITION}:states:::sqs:sendMessage",
+                "Parameters": {
+                    "QueueUrl": dead_letter_queue.queue_url,
+                    "MessageBody.$": "$.message",
+                    "MessageAttributes": {
+                        "job_id": {"DataType": "String", "StringValue.$": "$.job_id"}
+                    },
+                },
+                # Keep the job's details for the next step.
+                "ResultPath": "$.dead_letter",
+            },
         )
         keep_failed_job.add_retry()
 
@@ -144,21 +159,79 @@ class AwsOrchestratorProjectStack(Stack):
             self,
             "Job failed",
             error="JobFailed",
-            cause="The worker failed 3 times. The job is in DeadLetterQueue.",
+            cause="The job is in DeadLetterQueue. The Jobs table has the error.",
         )
 
-        run_worker.add_catch(
-            keep_failed_job.next(mark_failed).next(job_failed),
+        on_failed = keep_failed_job.next(mark_failed).next(job_failed)
+        run_worker.add_catch(on_failed, result_path="$.failure")
+
+        mark_done = tasks.DynamoUpdateItem(
+            self,
+            "Mark job as done",
+            table=self.jobs_table,
+            key={
+                "job_id": tasks.DynamoAttributeValue.from_string(
+                    sfn.JsonPath.string_at("$.job_id")
+                )
+            },
+            update_expression=(
+                "SET #message = :message, #status = :done, "
+                "#updated_at = :now, #output = :output"
+            ),
+            expression_attribute_names={
+                "#message": "message",
+                "#status": "status",
+                "#updated_at": "updated_at",
+                "#output": "output",
+            },
+            expression_attribute_values={
+                ":message": tasks.DynamoAttributeValue.from_string(
+                    sfn.JsonPath.string_at("$.message")
+                ),
+                ":done": tasks.DynamoAttributeValue.from_string("done"),
+                ":now": tasks.DynamoAttributeValue.from_string(
+                    sfn.JsonPath.string_at("$$.State.EnteredTime")
+                ),
+                ":output": tasks.DynamoAttributeValue.from_string(
+                    sfn.JsonPath.format("outputs/{}/", sfn.JsonPath.string_at("$.job_id"))
+                ),
+            },
+            result_path=sfn.JsonPath.DISCARD,
+        )
+        mark_done.add_retry()
+        mark_done.add_catch(on_failed, result_path="$.failure")
+
+        unknown_type = sfn.Pass(
+            self,
+            "Unknown job type",
+            result=sfn.Result.from_object({"Error": "UnknownJobType"}),
             result_path="$.failure",
         )
+
+        # "job:<type>" runs one of the five job types. Any other text goes to
+        # the first worker, as in V1.
+        choose_type = sfn.Choice(self, "Choose job type")
+        self.job_types = JobTypes(
+            self,
+            "JobTypes",
+            choice=choose_type,
+            on_done=mark_done.next(job_done),
+            on_failed=on_failed,
+        )
+        choose_type.when(
+            sfn.Condition.string_matches("$.message", f"{JOB_PREFIX}*"),
+            unknown_type.next(on_failed),
+        )
+        choose_type.otherwise(run_worker.next(job_done))
 
         self.workflow = sfn.StateMachine(
             self,
             "JobWorkflow",
             definition_body=sfn.DefinitionBody.from_chainable(
-                read_job.next(run_worker).next(job_done)
+                read_job.next(choose_type)
             ),
         )
+        dead_letter_queue.grant_send_messages(self.workflow)
 
         pipe_role = iam.Role(
             self,
@@ -204,8 +277,20 @@ class AwsOrchestratorProjectStack(Stack):
             ),
         )
 
+        web_app = WebApp(
+            self,
+            "WebApp",
+            work_queue=self.work_queue,
+            dead_letter_queue=dead_letter_queue,
+            jobs_table=self.jobs_table,
+        )
+
         CfnOutput(self, "WorkQueueUrl", value=self.work_queue.queue_url)
         CfnOutput(self, "WorkerLogGroupName", value=worker_logs.log_group_name)
         CfnOutput(self, "JobsTableName", value=self.jobs_table.table_name)
         CfnOutput(self, "DeadLetterQueueUrl", value=dead_letter_queue.queue_url)
         CfnOutput(self, "JobWorkflowArn", value=self.workflow.state_machine_arn)
+        CfnOutput(self, "DataBucketName", value=self.job_types.bucket.bucket_name)
+        CfnOutput(self, "PivotInstanceId", value=self.job_types.instance.instance_id)
+        CfnOutput(self, "PageUrl", value=web_app.url)
+        CfnOutput(self, "PageKeyId", value=web_app.page_key_id)

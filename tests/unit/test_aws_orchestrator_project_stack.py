@@ -1,8 +1,4 @@
-import importlib.util
-import json
 import logging
-import sys
-from unittest.mock import Mock
 
 import aws_cdk as cdk
 import pytest
@@ -12,47 +8,7 @@ from aws_orchestrator_project.aws_orchestrator_project_stack import (
     LAMBDA_DIR,
     AwsOrchestratorProjectStack,
 )
-
-
-@pytest.fixture(scope="module")
-def template() -> Template:
-    app = cdk.App()
-    stack = AwsOrchestratorProjectStack(app, "TestStack")
-    return Template.from_stack(stack)
-
-
-def only_id(template: Template, resource_type: str, properties: dict) -> str:
-    """Return the ID of the one resource that has these properties."""
-    [resource_id] = template.find_resources(resource_type, {"Properties": properties})
-    return resource_id
-
-
-@pytest.fixture(scope="module")
-def dead_letter_queue_id(template: Template) -> str:
-    return only_id(
-        template, "AWS::SQS::Queue", {"MessageRetentionPeriod": 14 * 24 * 60 * 60}
-    )
-
-
-@pytest.fixture(scope="module")
-def work_queue_id(template: Template) -> str:
-    return only_id(template, "AWS::SQS::Queue", {"VisibilityTimeout": 5 * 60})
-
-
-@pytest.fixture(scope="module")
-def steps(template: Template) -> dict:
-    """Return the workflow's steps, with resource IDs in place of ARNs."""
-    [workflow] = template.find_resources("AWS::StepFunctions::StateMachine").values()
-    _, parts = workflow["Properties"]["DefinitionString"]["Fn::Join"]
-
-    def as_text(part) -> str:
-        if isinstance(part, str):
-            return part
-        return part["Ref"] if "Ref" in part else part["Fn::GetAtt"][0]
-
-    definition = json.loads("".join(as_text(part) for part in parts))
-    assert definition["StartAt"] == "Read job"
-    return definition["States"]
+from tests.unit.conftest import NO_BUNDLING, only_id
 
 
 def test_creates_two_queues(template: Template) -> None:
@@ -130,7 +86,7 @@ def test_schedule_sends_a_job_to_work_queue_every_hour(
 
 
 def test_schedule_can_run_faster_for_a_quick_test() -> None:
-    app = cdk.App(context={"schedule_minutes": "1"})
+    app = cdk.App(context={**NO_BUNDLING, "schedule_minutes": "1"})
     stack = AwsOrchestratorProjectStack(app, "QuickTestStack")
 
     Template.from_stack(stack).has_resource_properties(
@@ -147,7 +103,7 @@ def test_workflow_passes_the_job_to_the_worker(template: Template, steps: dict) 
         "job_id.$": "$[0].messageId",
         "message.$": "$[0].body",
     }
-    assert steps["Read job"]["Next"] == "Run worker"
+    assert steps["Read job"]["Next"] == "Choose job type"
     assert steps["Run worker"]["Parameters"] == {
         "FunctionName": worker_id,
         "Payload.$": "$",
@@ -174,7 +130,11 @@ def test_failed_job_goes_to_dead_letter_queue_and_is_marked_failed(
     assert send["Parameters"] == {
         "QueueUrl": dead_letter_queue_id,
         "MessageBody.$": "$.message",
+        "MessageAttributes": {
+            "job_id": {"DataType": "String", "StringValue.$": "$.job_id"}
+        },
     }
+    assert send["ResultPath"] == "$.dead_letter"  # keeps the job's details
     assert send["Next"] == "Mark job as failed"
 
     mark = steps["Mark job as failed"]
@@ -227,14 +187,8 @@ def test_worker_can_only_write_rows_to_jobs_table(template: Template) -> None:
 
 
 @pytest.fixture
-def worker(monkeypatch: pytest.MonkeyPatch):
-    """Load worker.py with a fake boto3, so no test can reach AWS."""
-    monkeypatch.setitem(sys.modules, "boto3", Mock())
-    monkeypatch.setenv("JOBS_TABLE_NAME", "test-jobs")
-    spec = importlib.util.spec_from_file_location("worker", LAMBDA_DIR / "worker.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+def worker(load):
+    return load(LAMBDA_DIR / "worker.py", JOBS_TABLE_NAME="test-jobs")
 
 
 def saved_rows(worker) -> list[dict]:

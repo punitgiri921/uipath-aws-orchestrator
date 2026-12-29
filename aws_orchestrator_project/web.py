@@ -1,0 +1,121 @@
+"""The web page (S3 + CloudFront) and its API (API Gateway + one Lambda)."""
+
+from aws_cdk import Aws, Duration, RemovalPolicy
+from aws_cdk import aws_apigateway as apigateway
+from aws_cdk import aws_cloudfront as cloudfront
+from aws_cdk import aws_cloudfront_origins as origins
+from aws_cdk import aws_dynamodb as dynamodb
+from aws_cdk import aws_lambda as lambda_
+from aws_cdk import aws_s3 as s3
+from aws_cdk import aws_s3_deployment as s3_deployment
+from aws_cdk import aws_sqs as sqs
+from constructs import Construct
+
+from aws_orchestrator_project.jobs import JOB_TYPES, JUNK, ROOT, one_week_logs
+
+UI_BUILD_DIR = ROOT / "ui" / "dist"
+API_STAGE = "api"
+
+
+class WebApp(Construct):
+    def __init__(
+        self,
+        scope: Construct,
+        construct_id: str,
+        *,
+        work_queue: sqs.IQueue,
+        dead_letter_queue: sqs.IQueue,
+        jobs_table: dynamodb.ITable,
+    ) -> None:
+        super().__init__(scope, construct_id)
+
+        function = lambda_.Function(
+            self,
+            "ApiFunction",
+            runtime=lambda_.Runtime.PYTHON_3_13,
+            handler="api.handler",
+            code=lambda_.Code.from_asset(str(ROOT / "api"), exclude=JUNK),
+            timeout=Duration.seconds(29),  # API Gateway stops waiting at 29
+            memory_size=256,
+            log_group=one_week_logs(self, "ApiLogs"),
+            environment={
+                "WORK_QUEUE_URL": work_queue.queue_url,
+                "DEAD_LETTER_QUEUE_URL": dead_letter_queue.queue_url,
+                "JOBS_TABLE_NAME": jobs_table.table_name,
+                "JOB_TYPES": ",".join(JOB_TYPES),
+            },
+        )
+        work_queue.grant_send_messages(function)
+        dead_letter_queue.grant_consume_messages(function)
+        jobs_table.grant(
+            function,
+            "dynamodb:Scan",
+            "dynamodb:GetItem",
+            "dynamodb:PutItem",
+            "dynamodb:UpdateItem",
+        )
+
+        # The page is public, and each job costs a little. So every route needs
+        # a key, which AWS makes. It is never in the code or in the page.
+        api = apigateway.RestApi(
+            self,
+            "Api",
+            description="Run, list and retry orchestrator jobs",
+            endpoint_types=[apigateway.EndpointType.REGIONAL],
+            cloud_watch_role=False,
+            deploy_options=apigateway.StageOptions(stage_name=API_STAGE),
+            default_integration=apigateway.LambdaIntegration(function),
+            default_method_options=apigateway.MethodOptions(api_key_required=True),
+        )
+        for method, path in (("POST", "run"), ("GET", "jobs"), ("POST", "retry")):
+            api.root.add_resource(path).add_method(method)
+
+        page_key = api.add_api_key("PageKey")
+        plan = api.add_usage_plan(
+            "UsagePlan",
+            throttle=apigateway.ThrottleSettings(rate_limit=10, burst_limit=20),
+        )
+        plan.add_api_key(page_key)
+        plan.add_api_stage(stage=api.deployment_stage)
+
+        site_bucket = s3.Bucket(
+            self,
+            "SiteBucket",
+            block_public_access=s3.BlockPublicAccess.BLOCK_ALL,
+            enforce_ssl=True,
+            removal_policy=RemovalPolicy.DESTROY,
+            auto_delete_objects=True,
+        )
+        # One address for both: /api/* goes to API Gateway, the rest to S3.
+        distribution = cloudfront.Distribution(
+            self,
+            "Distribution",
+            comment="Job orchestrator page",
+            default_root_object="index.html",
+            default_behavior=cloudfront.BehaviorOptions(
+                origin=origins.S3BucketOrigin.with_origin_access_control(site_bucket),
+                viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+                response_headers_policy=cloudfront.ResponseHeadersPolicy.SECURITY_HEADERS,
+            ),
+            additional_behaviors={
+                f"/{API_STAGE}/*": cloudfront.BehaviorOptions(
+                    origin=origins.HttpOrigin(
+                        f"{api.rest_api_id}.execute-api.{Aws.REGION}.{Aws.URL_SUFFIX}"
+                    ),
+                    allowed_methods=cloudfront.AllowedMethods.ALLOW_ALL,
+                    cache_policy=cloudfront.CachePolicy.CACHING_DISABLED,
+                    origin_request_policy=cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
+                    viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.HTTPS_ONLY,
+                )
+            },
+        )
+        s3_deployment.BucketDeployment(
+            self,
+            "SiteFiles",
+            sources=[s3_deployment.Source.asset(str(UI_BUILD_DIR), exclude=JUNK)],
+            destination_bucket=site_bucket,
+            distribution=distribution,
+        )
+
+        self.url = f"https://{distribution.distribution_domain_name}"
+        self.page_key_id = page_key.key_id

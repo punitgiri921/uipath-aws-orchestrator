@@ -26,6 +26,12 @@ jobs:
       - name: Install Python packages
         run: pip install -r requirements.txt -r requirements-dev.txt
 
+      - name: Build the web page
+        working-directory: ui
+        run: |
+          npm ci
+          npm run build
+
       - name: Run tests
         run: pytest
 
