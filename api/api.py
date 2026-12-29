@@ -1,12 +1,16 @@
-"""The web page's API: run a job, list the jobs, retry a failed job."""
+"""The web page's API: run a job, list the jobs and their files, retry a failed job."""
 
 import json
 import logging
 import os
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
+from urllib.parse import quote
 
 import boto3
 from boto3.dynamodb.conditions import Attr
+from botocore.config import Config
 from botocore.exceptions import ClientError
 
 logger = logging.getLogger()
@@ -14,15 +18,24 @@ logger.setLevel(logging.INFO)
 
 sqs = boto3.client("sqs")
 jobs_table = boto3.resource("dynamodb").Table(os.environ["JOBS_TABLE_NAME"])
+# A download link only works at the address it was signed for. S3's default
+# address can redirect to the bucket's region, so use the region's own address.
+s3 = boto3.client(
+    "s3",
+    endpoint_url=f"https://s3.{os.environ['AWS_REGION']}.amazonaws.com",
+    config=Config(signature_version="s3v4"),
+)
 
 WORK_QUEUE_URL = os.environ["WORK_QUEUE_URL"]
 DEAD_LETTER_QUEUE_URL = os.environ["DEAD_LETTER_QUEUE_URL"]
 JOB_TYPES = os.environ["JOB_TYPES"].split(",")
+DATA_BUCKET = os.environ["DATA_BUCKET"]
 
 NEWEST_JOBS = 50
 DEAD_LETTER_DAYS = 14  # DeadLetterQueue deletes messages after this long
 HOLD_SECONDS = 60  # how long messages stay hidden while retry looks through them
 MAX_LOOKS = 15
+LINK_SECONDS = 5 * 60  # how long a download link works
 
 
 class ApiError(Exception):
@@ -72,6 +85,51 @@ def run(event):
     return 202, {"job_id": start_job(f"job:{job_type}")}
 
 
+@lru_cache(maxsize=500)
+def output_keys(folder):
+    """Return the S3 keys in a finished job's folder.
+
+    The page asks every few seconds, and a finished job's files don't change,
+    so each folder is only looked up once while this Lambda stays warm.
+    """
+    pages = s3.get_paginator("list_objects_v2").paginate(
+        Bucket=DATA_BUCKET, Prefix=folder
+    )
+    return [
+        item["Key"]
+        for page in pages
+        for item in page.get("Contents", [])
+        if not item["Key"].endswith("/")  # a folder made in the S3 console
+    ]
+
+
+def download_link(key):
+    """Return a link that downloads one private file and soon stops working."""
+    name = quote(key.rsplit("/", 1)[-1], safe="")
+    return s3.generate_presigned_url(
+        "get_object",
+        Params={
+            "Bucket": DATA_BUCKET,
+            "Key": key,
+            # Save the file instead of opening it in the tab.
+            "ResponseContentDisposition": f"attachment; filename*=UTF-8''{name}",
+        },
+        ExpiresIn=LINK_SECONDS,
+    )
+
+
+def add_files(jobs):
+    """Give each finished job that has an output folder a list of its files."""
+    finished = [job for job in jobs if job["status"] == "done" and job.get("output")]
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        folders = list(pool.map(output_keys, [job["output"] for job in finished]))
+    for job, keys in zip(finished, folders):
+        job["files"] = [
+            {"name": key.removeprefix(job["output"]), "url": download_link(key)}
+            for key in keys
+        ]
+
+
 def list_jobs(event):
     rows, page = [], {}
     while True:
@@ -83,9 +141,12 @@ def list_jobs(event):
             break
     rows.sort(key=lambda row: row["updated_at"], reverse=True)
 
+    newest = rows[:NEWEST_JOBS]
+    add_files(newest)
+
     oldest = (now() - timedelta(days=DEAD_LETTER_DAYS)).isoformat()
     return 200, {
-        "jobs": rows[:NEWEST_JOBS],
+        "jobs": newest,
         "dead_letters": [
             row
             for row in rows

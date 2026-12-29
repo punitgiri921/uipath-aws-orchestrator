@@ -105,6 +105,19 @@ function DeadLetters({ jobs, onRetry, busy }) {
   );
 }
 
+function Downloads({ files }) {
+  if (!files?.length) return "–";
+  return (
+    <div className="downloads">
+      {files.map(({ name, url }) => (
+        <a key={name} className="button secondary" href={url} download>
+          Download {name}
+        </a>
+      ))}
+    </div>
+  );
+}
+
 function JobsList({ jobs }) {
   return (
     <section className="card wide">
@@ -120,6 +133,7 @@ function JobsList({ jobs }) {
                 <th>Status</th>
                 <th>Updated</th>
                 <th>Output in S3</th>
+                <th>Files</th>
               </tr>
             </thead>
             <tbody>
@@ -131,6 +145,7 @@ function JobsList({ jobs }) {
                   </td>
                   <td className="nowrap">{new Date(job.updated_at).toLocaleString()}</td>
                   <td>{job.output ? <code>{job.output}</code> : "–"}</td>
+                  <td><Downloads files={job.files} /></td>
                 </tr>
               ))}
             </tbody>
@@ -184,7 +199,13 @@ export default function App() {
     refresh();
     // Don't keep asking while the tab is in the background.
     const timer = setInterval(() => document.hidden || refresh(), REFRESH_MS);
-    return () => clearInterval(timer);
+    // Download links stop working after a few minutes, so get new ones on return.
+    const onReturn = () => document.hidden || refresh();
+    document.addEventListener("visibilitychange", onReturn);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onReturn);
+    };
   }, [pageKey, refresh]);
 
   const send = async (path, body, done) => {

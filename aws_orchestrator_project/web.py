@@ -5,6 +5,7 @@ from aws_cdk import aws_apigateway as apigateway
 from aws_cdk import aws_cloudfront as cloudfront
 from aws_cdk import aws_cloudfront_origins as origins
 from aws_cdk import aws_dynamodb as dynamodb
+from aws_cdk import aws_iam as iam
 from aws_cdk import aws_lambda as lambda_
 from aws_cdk import aws_s3 as s3
 from aws_cdk import aws_s3_deployment as s3_deployment
@@ -26,6 +27,7 @@ class WebApp(Construct):
         work_queue: sqs.IQueue,
         dead_letter_queue: sqs.IQueue,
         jobs_table: dynamodb.ITable,
+        data_bucket: s3.IBucket,
     ) -> None:
         super().__init__(scope, construct_id)
 
@@ -43,6 +45,7 @@ class WebApp(Construct):
                 "DEAD_LETTER_QUEUE_URL": dead_letter_queue.queue_url,
                 "JOBS_TABLE_NAME": jobs_table.table_name,
                 "JOB_TYPES": ",".join(JOB_TYPES),
+                "DATA_BUCKET": data_bucket.bucket_name,
             },
         )
         work_queue.grant_send_messages(function)
@@ -53,6 +56,21 @@ class WebApp(Construct):
             "dynamodb:GetItem",
             "dynamodb:PutItem",
             "dynamodb:UpdateItem",
+        )
+        # A download link can only do what this function can do. So the function
+        # can list and read job outputs, and nothing else in the bucket.
+        function.add_to_role_policy(
+            iam.PolicyStatement(
+                actions=["s3:ListBucket"],
+                resources=[data_bucket.bucket_arn],
+                conditions={"StringLike": {"s3:prefix": "outputs/*"}},
+            )
+        )
+        function.add_to_role_policy(
+            iam.PolicyStatement(
+                actions=["s3:GetObject"],
+                resources=[data_bucket.arn_for_objects("outputs/*")],
+            )
         )
 
         # The page is public, and each job costs a little. So every route needs

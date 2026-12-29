@@ -80,6 +80,8 @@ def load(monkeypatch: pytest.MonkeyPatch):
         boto3 = Mock()
         conditions = ModuleType("boto3.dynamodb.conditions")
         conditions.Attr = lambda name: Mock(not_exists=lambda: f"{name} is new")
+        config = ModuleType("botocore.config")
+        config.Config = dict
         exceptions = ModuleType("botocore.exceptions")
         exceptions.ClientError = type("ClientError", (Exception,), {})
         for name, module in {
@@ -87,6 +89,7 @@ def load(monkeypatch: pytest.MonkeyPatch):
             "boto3.dynamodb": ModuleType("boto3.dynamodb"),
             "boto3.dynamodb.conditions": conditions,
             "botocore": ModuleType("botocore"),
+            "botocore.config": config,
             "botocore.exceptions": exceptions,
         }.items():
             monkeypatch.setitem(sys.modules, name, module)

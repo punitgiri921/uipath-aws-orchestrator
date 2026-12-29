@@ -283,6 +283,7 @@ class AwsOrchestratorProjectStack(Stack):
             work_queue=self.work_queue,
             dead_letter_queue=dead_letter_queue,
             jobs_table=self.jobs_table,
+            data_bucket=self.job_types.bucket,
         )
 
         CfnOutput(self, "WorkQueueUrl", value=self.work_queue.queue_url)

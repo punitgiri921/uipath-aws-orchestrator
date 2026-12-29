@@ -13,6 +13,15 @@ from tests.unit.conftest import allowed_actions
 # --- The AWS parts ---
 
 
+def data_bucket_id(template: Template) -> str:
+    [bucket] = [
+        bucket_id
+        for bucket_id in template.find_resources("AWS::S3::Bucket")
+        if bucket_id.startswith("JobTypesDataBucket")
+    ]
+    return bucket
+
+
 def test_api_has_three_routes_that_all_need_the_key(template: Template) -> None:
     paths = {
         resource_id: resource["Properties"]["PathPart"]
@@ -63,7 +72,7 @@ def test_cloudfront_sends_api_calls_to_api_gateway(template: Template) -> None:
     )
 
 
-def test_api_can_use_only_the_queues_and_the_table(template: Template) -> None:
+def test_api_can_use_only_the_queues_the_table_and_job_outputs(template: Template) -> None:
     [role] = [
         role_id
         for role_id in template.find_resources("AWS::IAM::Role")
@@ -76,7 +85,42 @@ def test_api_can_use_only_the_queues_and_the_table(template: Template) -> None:
         "dynamodb:PutItem",
         "dynamodb:UpdateItem",
     }
-    assert {action.split(":")[0] for action in allowed} == {"dynamodb", "sqs"}
+    assert {action.split(":")[0] for action in allowed} == {"dynamodb", "sqs", "s3"}
+
+
+def test_api_can_only_list_and_read_job_outputs(template: Template) -> None:
+    bucket = data_bucket_id(template)
+    statements = [
+        statement
+        for policy_id, policy in template.find_resources("AWS::IAM::Policy").items()
+        if policy_id.startswith("WebAppApiFunction")
+        for statement in policy["Properties"]["PolicyDocument"]["Statement"]
+        if "s3:" in json.dumps(statement["Action"])
+    ]
+    bucket_arn = {"Fn::GetAtt": [bucket, "Arn"]}
+    assert statements == [
+        {
+            "Action": "s3:ListBucket",
+            "Condition": {"StringLike": {"s3:prefix": "outputs/*"}},
+            "Effect": "Allow",
+            "Resource": bucket_arn,
+        },
+        {
+            "Action": "s3:GetObject",
+            "Effect": "Allow",
+            "Resource": {"Fn::Join": ["", [bucket_arn, "/outputs/*"]]},
+        },
+    ]
+
+
+def test_data_bucket_stays_private(template: Template) -> None:
+    bucket = template.find_resources("AWS::S3::Bucket")[data_bucket_id(template)]
+    assert bucket["Properties"]["PublicAccessBlockConfiguration"] == {
+        "BlockPublicAcls": True,
+        "BlockPublicPolicy": True,
+        "IgnorePublicAcls": True,
+        "RestrictPublicBuckets": True,
+    }
 
 
 def test_page_offers_every_job_type() -> None:
@@ -160,6 +204,32 @@ class FakeTable:
         return page
 
 
+class FakeS3:
+    """A bucket that lists two files per page and makes pretend links."""
+
+    def __init__(self) -> None:
+        self.keys = []
+        self.lookups = []
+        self.links = []
+
+    def get_paginator(self, name):
+        assert name == "list_objects_v2"
+        return SimpleNamespace(paginate=self.paginate)
+
+    def paginate(self, Bucket, Prefix):
+        assert Bucket == "data"
+        self.lookups.append(Prefix)
+        found = [{"Key": key} for key in self.keys if key.startswith(Prefix)]
+        if not found:
+            return [{}]  # S3 leaves "Contents" out when there is nothing
+        return [{"Contents": found[i : i + 2]} for i in range(0, len(found), 2)]
+
+    def generate_presigned_url(self, action, Params, ExpiresIn):
+        assert action == "get_object" and Params["Bucket"] == "data"
+        self.links.append({**Params, "ExpiresIn": ExpiresIn})
+        return f"https://link/{Params['Key']}?number={len(self.links)}"
+
+
 @pytest.fixture
 def api(load):
     module = load(
@@ -168,7 +238,11 @@ def api(load):
         WORK_QUEUE_URL="work",
         DEAD_LETTER_QUEUE_URL="dead",
         JOB_TYPES=",".join(JOB_TYPES),
+        DATA_BUCKET="data",
+        AWS_REGION="ap-southeast-2",
     )
+    s3_options = module.boto3.client.call_args.kwargs
+    module.s3 = FakeS3()
     module.sqs = FakeSqs()
     module.jobs_table = FakeTable(module.ClientError)
 
@@ -181,7 +255,9 @@ def api(load):
         answer = module.handler(event, None)
         return answer["statusCode"], json.loads(answer["body"])
 
-    def add_row(job_id: str, status: str, message="job:sales-chart", days_ago=0.0):
+    def add_row(
+        job_id: str, status: str, message="job:sales-chart", days_ago=0.0, files=None
+    ):
         updated = datetime.now(timezone.utc) - timedelta(days=days_ago)
         module.jobs_table.rows[job_id] = {
             "job_id": job_id,
@@ -189,12 +265,18 @@ def api(load):
             "status": status,
             "updated_at": updated.isoformat(),
         }
+        if files is not None:
+            folder = f"outputs/{job_id}/"
+            module.jobs_table.rows[job_id]["output"] = folder
+            module.s3.keys += [folder + name for name in files]
 
     return SimpleNamespace(
         module=module,
         call=call,
         add_row=add_row,
         sqs=module.sqs,
+        s3=module.s3,
+        s3_options=s3_options,
         rows=module.jobs_table.rows,
     )
 
@@ -232,6 +314,64 @@ def test_jobs_lists_every_page_newest_first(api) -> None:
     assert [job["job_id"] for job in body["jobs"]] == [
         "job-4", "job-3", "job-2", "job-1", "job-0",
     ]
+
+
+def test_finished_job_has_one_link_per_file(api) -> None:
+    api.add_row("three", "done", files=["a.xlsx", "b.png", "more/c.txt"])
+    api.add_row("one", "done", files=["hello.txt"])
+    _, body = api.call("GET", "/jobs")
+
+    files = {job["job_id"]: job["files"] for job in body["jobs"]}
+    assert [file["name"] for file in files["three"]] == ["a.xlsx", "b.png", "more/c.txt"]
+    assert [file["name"] for file in files["one"]] == ["hello.txt"]
+    for job_id, job_files in files.items():
+        for file in job_files:
+            key = f"outputs/{job_id}/{file['name']}"
+            assert file["url"].startswith(f"https://link/{key}?")
+
+
+def test_only_finished_jobs_with_a_folder_have_files(api) -> None:
+    api.add_row("running", "in progress")
+    api.add_row("broken", "failed", files=["half-written.xlsx"])
+    api.add_row("from-v1", "done")
+    _, body = api.call("GET", "/jobs")
+    assert not any("files" in job for job in body["jobs"])
+    assert api.s3.lookups == []
+
+
+def test_an_empty_folder_gives_no_links(api) -> None:
+    api.add_row("empty", "done", files=[""])  # only the folder itself
+    _, body = api.call("GET", "/jobs")
+    assert body["jobs"][0]["files"] == []
+
+
+def test_links_are_short_lived_and_download_the_file(api) -> None:
+    api.add_row("job", "done", files=["more/my café.txt"])
+    api.call("GET", "/jobs")
+    assert api.s3.links == [
+        {
+            "Bucket": "data",
+            "Key": "outputs/job/more/my café.txt",
+            "ResponseContentDisposition": "attachment; filename*=UTF-8''my%20caf%C3%A9.txt",
+            "ExpiresIn": 300,
+        }
+    ]
+
+
+def test_links_are_signed_for_the_buckets_region(api) -> None:
+    assert api.s3_options == {
+        "endpoint_url": "https://s3.ap-southeast-2.amazonaws.com",
+        "config": {"signature_version": "s3v4"},
+    }
+
+
+def test_refresh_makes_new_links_without_listing_the_folder_again(api) -> None:
+    api.add_row("job", "done", files=["hello.txt"])
+    first, second = (
+        api.call("GET", "/jobs")[1]["jobs"][0]["files"][0]["url"] for _ in range(2)
+    )
+    assert first != second
+    assert api.s3.lookups == ["outputs/job/"]
 
 
 def test_dead_letters_are_failed_jobs_the_queue_still_has(api) -> None:
