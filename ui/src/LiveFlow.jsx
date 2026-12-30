@@ -73,7 +73,8 @@ export default function LiveFlow({ flow, jobName, headingRef }) {
       <p className="muted">
         This comes from AWS: the Jobs table first, then the job's Step Functions history. It runs
         about 2 seconds behind, and quick steps stay lit a little longer so you can see them.
-        Fargate, EC2 and the macro show as one long step, and their files are saved during it.
+        Fargate, EC2, the macro and the stock bot show as one long step, and their files are
+        saved during it.
       </p>
       {flow.error && <p role="alert" className="error">Couldn't follow the jobs: {flow.error}</p>}
       {jobs.length === 0 ? (

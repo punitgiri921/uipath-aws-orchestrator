@@ -1,4 +1,4 @@
-"""The six job types: what runs each one, and its steps in the workflow."""
+"""The seven job types: what runs each one, and its steps in the workflow."""
 
 import shutil
 import subprocess
@@ -31,6 +31,7 @@ INPUT_KEY_PATTERN = r"^input/[A-Za-z0-9][A-Za-z0-9 ._()-]{0,99}\.xls[xm]$"
 JOB_PREFIX = "job:"
 JOB_TYPES = [
     "lambda-1", "lambda-2", "format-orders", "sales-chart", "pivot-summary", "run-macro",
+    "stock-bot",
 ]
 
 # Files that Windows, Google Drive and Python add, which AWS doesn't need
@@ -146,6 +147,7 @@ class JobTypes(Construct):
             "sales-chart": self.fargate_job(),
             "pivot-summary": self.ec2_job(),
             "run-macro": self.macro_job(),
+            "stock-bot": self.stock_bot_job(),
         }
         assert list(starts) == JOB_TYPES
         for job_type, start in starts.items():
@@ -190,7 +192,38 @@ class JobTypes(Construct):
             },
         )
         self.allow_job_files(function)
+        return self.run_lambda(step, function)
 
+    def container_lambda(
+        self, construct_id: str, module: str, allowed: dict[str, str]
+    ) -> lambda_.Function:
+        """A Lambda for a program that is too big for an ordinary one.
+
+        allowed has the only things it can do in the bucket: {action: folder}.
+        """
+        function = lambda_.DockerImageFunction(
+            self,
+            construct_id,
+            code=lambda_.DockerImageCode.from_image_asset(
+                str(JOBS_DIR / module),
+                exclude=JUNK,
+                platform=ecr_assets.Platform.LINUX_AMD64,
+            ),
+            timeout=Duration.minutes(15),
+            memory_size=2048,  # more memory also means a faster processor
+            log_group=one_week_logs(self, f"{construct_id}Logs"),
+            environment={"DATA_BUCKET": self.bucket.bucket_name},
+        )
+        for action, folder in allowed.items():
+            function.add_to_role_policy(
+                iam.PolicyStatement(
+                    actions=[action],
+                    resources=[self.bucket.arn_for_objects(f"{folder}/*")],
+                )
+            )
+        return function
+
+    def run_lambda(self, step: str, function: lambda_.IFunction) -> sfn.IChainable:
         run = tasks.LambdaInvoke(
             self,
             step,
@@ -414,29 +447,11 @@ class JobTypes(Construct):
         return send.next(wait).next(check).next(finished)
 
     def macro_job(self) -> sfn.IChainable:
-        # LibreOffice is too big for an ordinary Lambda, so this one is a container.
-        function = lambda_.DockerImageFunction(
-            self,
-            "Lambda4",
-            code=lambda_.DockerImageCode.from_image_asset(
-                str(JOBS_DIR / "run_macro"),
-                exclude=JUNK,
-                platform=ecr_assets.Platform.LINUX_AMD64,
-            ),
-            timeout=Duration.minutes(15),
-            memory_size=2048,  # more memory also means a faster processor
-            log_group=one_week_logs(self, "Lambda4Logs"),
-            environment={"DATA_BUCKET": self.bucket.bucket_name},
-        )
         # A macro can do anything that this Lambda can do. So its role is narrower
         # than the other jobs' roles: it can't list or delete any files.
-        for action, folder in {"s3:GetObject": "input", "s3:PutObject": "outputs"}.items():
-            function.add_to_role_policy(
-                iam.PolicyStatement(
-                    actions=[action],
-                    resources=[self.bucket.arn_for_objects(f"{folder}/*")],
-                )
-            )
+        function = self.container_lambda(
+            "Lambda4", "run_macro", {"s3:GetObject": "input", "s3:PutObject": "outputs"}
+        )
 
         run = tasks.LambdaInvoke(
             self,
@@ -457,3 +472,9 @@ class JobTypes(Construct):
             .otherwise(self.on_failed)
         )
         return run.next(worked)
+
+    def stock_bot_job(self) -> sfn.IChainable:
+        # The bot reads a web page, not an input file. It isn't in the VPC, so it can
+        # reach the internet. If it stops early, it raises its own error.
+        function = self.container_lambda("Lambda5", "stock_bot", {"s3:PutObject": "outputs"})
+        return self.run_lambda("Run Lambda 5", function)

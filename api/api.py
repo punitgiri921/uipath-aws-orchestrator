@@ -195,15 +195,24 @@ def download_link(key):
     )
 
 
+def output_folder(job):
+    """Return the S3 folder with the files that a job made, or None."""
+    if job["message"] == "job:stock-bot" and job["status"] in ("failed", "retried"):
+        # Its row has no folder, because it failed. But the bot has saved its log
+        # there, and usually a screenshot, which say why it stopped.
+        return f"outputs/{job['job_id']}/"
+    return job.get("output") if job["status"] == "done" else None
+
+
 def add_files(jobs):
     """Give each finished job that has an output folder a list of its files."""
-    finished = [job for job in jobs if job["status"] == "done" and job.get("output")]
+    finished = [(job, folder) for job in jobs if (folder := output_folder(job))]
     with ThreadPoolExecutor(max_workers=10) as pool:
-        folders = list(pool.map(output_keys, [job["output"] for job in finished]))
-    for job, keys in zip(finished, folders):
+        found = list(pool.map(output_keys, [folder for _, folder in finished]))
+    for (job, folder), keys in zip(finished, found):
+        job["output"] = folder
         job["files"] = [
-            {"name": key.removeprefix(job["output"]), "url": download_link(key)}
-            for key in keys
+            {"name": key.removeprefix(folder), "url": download_link(key)} for key in keys
         ]
 
 

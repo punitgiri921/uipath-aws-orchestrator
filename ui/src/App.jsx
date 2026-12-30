@@ -10,7 +10,9 @@ const JOB_TYPES = [
   { id: "format-orders", name: "Lambda 3", about: "Formats the orders table in Excel" },
   { id: "sales-chart", name: "Fargate", about: "Draws the sales by product chart" },
   { id: "pivot-summary", name: "EC2", about: "Builds the pivot summary sheet" },
+  { id: "stock-bot", name: "Stock bot", about: "Reads prices from a stock practice page" },
 ];
+const NO_INPUT = "stock-bot"; // the one job type that doesn't read the input file
 const MACRO_JOB = { id: "run-macro", name: "Excel macro", about: "Runs btn_run_macro" };
 const PAGE_SIZES = [5, 10, 20, 50]; // the API accepts these sizes only
 const REFRESH_MS = 5000;
@@ -90,6 +92,11 @@ function RunForm({ onRun, busy, inputs, onUpload }) {
           </label>
         ))}
       </fieldset>
+      {type === NO_INPUT && (
+        <p className="muted">
+          This job opens a web page in a browser. It doesn't use the input file.
+        </p>
+      )}
       <button disabled={busy}>Run job</button>
       <section className="macro">
         <h3>Excel macro</h3>
@@ -217,7 +224,7 @@ function JobsList({ data, view, onView }) {
                   <tr key={job.job_id}>
                     <td>
                       {jobName(job.message)}
-                      {job.input_key && (
+                      {job.input_key && job.message !== `job:${NO_INPUT}` && (
                         <div className="muted">Input: {job.input_key.replace("input/", "")}</div>
                       )}
                     </td>

@@ -1,4 +1,4 @@
-"""The six job types: the workflow's branches, the AWS parts and the job code."""
+"""The seven job types: the workflow's branches, the AWS parts and the job code."""
 
 import io
 import re
@@ -28,6 +28,7 @@ FIRST_STEPS = {
     "job:sales-chart": "Run Fargate task",
     "job:pivot-summary": "Send EC2 command",
     "job:run-macro": "Run Lambda 4",
+    "job:stock-bot": "Run Lambda 5",
 }
 
 
@@ -83,7 +84,8 @@ def test_failed_step_goes_to_dead_letter_queue(steps: dict, step: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "step", ["Run Lambda 1", "Run Lambda 2", "Run Lambda 3", "Run Fargate task"]
+    "step",
+    ["Run Lambda 1", "Run Lambda 2", "Run Lambda 3", "Run Fargate task", "Run Lambda 5"],
 )
 def test_finished_job_is_marked_done(steps: dict, step: str) -> None:
     assert steps[step]["ResultPath"] is None  # keeps the job's details
@@ -180,13 +182,21 @@ def test_jobs_can_only_read_input_and_write_outputs(template: Template) -> None:
         assert not any(action.startswith("s3:Delete") for action in allowed)
 
 
-def test_an_uploaded_macro_can_only_read_input_and_write_outputs(
-    template: Template,
+@pytest.mark.parametrize(
+    "role_name, allowed",
+    [
+        # An uploaded macro can do anything that Lambda 4 can do.
+        ("JobTypesLambda4ServiceRole", {"s3:GetObject": "input", "s3:PutObject": "outputs"}),
+        ("JobTypesLambda5ServiceRole", {"s3:PutObject": "outputs"}),
+    ],
+)
+def test_container_lambdas_can_do_nothing_else(
+    template: Template, role_name: str, allowed: dict
 ) -> None:
     [role] = [
         role_id
         for role_id in template.find_resources("AWS::IAM::Role")
-        if role_id.startswith("JobTypesLambda4ServiceRole")
+        if role_id.startswith(role_name)
     ]
     bucket = only_id(
         template, "AWS::S3::Bucket", {"CorsConfiguration": Match.any_value()}
@@ -196,15 +206,20 @@ def test_an_uploaded_macro_can_only_read_input_and_write_outputs(
         return [{"Fn::Join": ["", [{"Fn::GetAtt": [bucket, "Arn"]}, f"/{folder}/*"]]}]
 
     assert allowed_actions(template, role) == {
-        "s3:GetObject": files_in("input"),
-        "s3:PutObject": files_in("outputs"),
+        action: files_in(folder) for action, folder in allowed.items()
     }
 
 
-def test_macro_job_is_a_container_with_enough_time_and_memory(template: Template) -> None:
-    template.has_resource_properties(
+def test_container_lambdas_have_enough_time_and_memory(template: Template) -> None:
+    template.resource_properties_count_is(
         "AWS::Lambda::Function",
-        {"PackageType": "Image", "Timeout": 15 * 60, "MemorySize": 2048},
+        {
+            "PackageType": "Image",
+            "Timeout": 15 * 60,
+            "MemorySize": 2048,
+            "VpcConfig": Match.absent(),  # the VPC has no way out for a Lambda
+        },
+        2,
     )
 
 

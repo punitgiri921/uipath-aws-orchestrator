@@ -478,9 +478,20 @@ def test_only_finished_jobs_with_a_folder_have_files(api) -> None:
     api.add_row("running", "in progress")
     api.add_row("broken", "failed", files=["half-written.xlsx"])
     api.add_row("from-v1", "done")
+    api.add_row("running-bot", "in progress", message="job:stock-bot")
     _, body = api.call("GET", "/jobs")
     assert not any("files" in job for job in body["jobs"])
     assert api.s3.lookups == []
+
+
+@pytest.mark.parametrize("status", ["failed", "retried"])
+def test_failed_stock_bot_has_links_to_what_says_why(api, status) -> None:
+    api.add_row("bot", status, message="job:stock-bot")
+    api.s3.keys += ["outputs/bot/RUN-1.log", "outputs/bot/RUN-1_EX-01.png"]
+    _, body = api.call("GET", "/jobs")
+    [job] = body["jobs"]
+    assert job["output"] == "outputs/bot/"
+    assert [file["name"] for file in job["files"]] == ["RUN-1.log", "RUN-1_EX-01.png"]
 
 
 def test_an_empty_folder_gives_no_links(api) -> None:
@@ -745,19 +756,26 @@ def test_flow_shows_tries_and_the_dead_letter_queue(api) -> None:
     assert job["error"] == "Oh no" and not job["active"]
 
 
-def test_flow_shows_the_macro_job(api) -> None:
+@pytest.mark.parametrize(
+    "job_type, its_steps, box, text",
+    [
+        (
+            "run-macro", ["Run Lambda 4", "Macro worked?"],
+            "lambda-4", "LibreOffice: running macro",
+        ),
+        ("stock-bot", ["Run Lambda 5"], "lambda-5", "Browser: reading prices"),
+    ],
+)
+def test_flow_shows_the_container_lambdas(api, job_type, its_steps, box, text) -> None:
     events = [
-        *START, *entered("Choose job type", "Run Lambda 4"), {"type": "TaskScheduled"},
-        *entered("Macro worked?", "Mark job as done", "Job done"),
+        *START, *entered("Choose job type", *its_steps, "Mark job as done", "Job done"),
         {"type": "ExecutionSucceeded"},
     ]
-    add_execution(api, "macro", events, status="done", message="job:run-macro")
-    [job] = follow(api, "macro")
-    assert texts(job)[-4:] == [
-        "Choice: run-macro", "LibreOffice: running macro", "writing outputs", "done",
-    ]
-    assert job["trail"][-3]["box"] == "lambda-4"
-    assert job["trail"][-2]["arrows"] == ["lambda-4-bucket"]
+    add_execution(api, "job", events, status="done", message=f"job:{job_type}")
+    [job] = follow(api, "job")
+    assert texts(job)[-4:] == [f"Choice: {job_type}", text, "writing outputs", "done"]
+    assert job["trail"][-3]["box"] == box
+    assert job["trail"][-2]["arrows"] == [f"{box}-bucket"]
 
 
 def test_flow_shows_the_ec2_loop_as_one_step(api) -> None:

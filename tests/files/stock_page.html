@@ -1,0 +1,35 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Stock page for test_stock_bot.py</title>
+<!-- The parts of the real page that page.py uses. The price changes 10 times a second
+     here, so the test is quick. #no-companies at the end of the address empties the list. -->
+<div class="navbar2">
+  <select id="country">
+    <option value="None">----- Select -----</option>
+    <option value="Exenon UI  Pharma.">Exenon UI  Pharma.</option>
+    <option value="WEX Academy Inc.">WEX Academy Inc.</option>
+  </select>
+  <input type="image" alt="Search">
+</div>
+<h1 id="result">Exenon UI Pharma</h1>
+<span id="cnt">70.65</span>
+<h5>Last Updated: <span id="CurDate">update 0</span></h5>
+<script>
+  const START = { "Exenon UI  Pharma.": 69, "WEX Academy Inc.": 57 };
+  const find = (selector) => document.querySelector(selector);
+  let price = 70.65;
+  let updates = 0;
+  const showPrice = () => (find("#cnt").textContent = price.toFixed(2));
+  if (location.hash === "#no-companies") find("#country").length = 1;
+  find(".navbar2 input").onclick = () => {
+    find("#result").textContent = find("#country").value;
+    price = START[find("#country").value];
+    showPrice();
+  };
+  setInterval(() => {
+    price -= 0.01;
+    updates += 1;
+    showPrice();
+    find("#CurDate").textContent = `update ${updates}`;
+  }, 100);
+</script>

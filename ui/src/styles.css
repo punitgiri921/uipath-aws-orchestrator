@@ -13,7 +13,7 @@
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--text); }
-main { max-width: 1100px; margin: 0 auto; padding: 1.5rem 1rem 3rem; }
+main { max-width: 1200px; margin: 0 auto; padding: 1.5rem 1rem 3rem; }
 main.narrow { max-width: 460px; }
 header { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
 h1 { font-size: 1.5rem; }
@@ -68,7 +68,7 @@ select { flex: 1; min-width: 0; padding: 0.55rem; font: inherit; border: 1px sol
 .flow-jobs { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 0.5rem; margin-bottom: 1rem; max-height: none; }
 .flow-jobs li { display: block; border: 1px solid var(--line); border-left: 6px solid; border-radius: 8px; padding: 0.45rem 0.75rem; font-size: 0.92rem; }
 .flow-jobs li > * { display: block; }
-.flow-map { display: block; width: 100%; min-width: 860px; height: auto; }
+.flow-map { display: block; width: 100%; min-width: 960px; height: auto; }
 .flow-map marker path { fill: var(--muted); }
 .flow-box { fill: var(--muted); fill-opacity: 0.08; stroke: var(--line); stroke-width: 1.5; }
 .flow-box.lit { fill-opacity: 0.16; stroke-width: 3; }
