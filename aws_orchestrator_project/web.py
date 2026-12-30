@@ -13,7 +13,13 @@ from aws_cdk import aws_sqs as sqs
 from aws_cdk import aws_stepfunctions as sfn
 from constructs import Construct
 
-from aws_orchestrator_project.jobs import JOB_TYPES, JUNK, ROOT, one_week_logs
+from aws_orchestrator_project.jobs import (
+    CONFIG_FOLDER,
+    JOB_TYPES,
+    JUNK,
+    ROOT,
+    one_week_logs,
+)
 
 UI_BUILD_DIR = ROOT / "ui" / "dist"
 API_STAGE = "api"
@@ -62,7 +68,8 @@ class WebApp(Construct):
         # Lets the page follow a job. This covers this workflow's executions only.
         workflow.grant_execution(function, "states:GetExecutionHistory")
         # A link can only do what this function can do. So the function can list and
-        # read job outputs, list and add Excel input files, and nothing else.
+        # read job outputs, list and add Excel input files, add stock bot settings, and
+        # nothing else.
         function.add_to_role_policy(
             iam.PolicyStatement(
                 actions=["s3:ListBucket"],
@@ -82,6 +89,7 @@ class WebApp(Construct):
                 resources=[
                     data_bucket.arn_for_objects("input/*.xlsx"),
                     data_bucket.arn_for_objects("input/*.xlsm"),
+                    data_bucket.arn_for_objects(f"{CONFIG_FOLDER}/*.json"),
                 ],
             )
         )

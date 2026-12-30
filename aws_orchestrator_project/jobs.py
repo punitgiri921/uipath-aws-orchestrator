@@ -26,13 +26,17 @@ JOBS_DIR = ROOT / "jobs"
 INPUT_KEY = "input/orders.xlsx"  # what a job reads if no other file was chosen
 # The names that api.py accepts. They are safe inside double quotes in a shell.
 INPUT_KEY_PATTERN = r"^input/[A-Za-z0-9][A-Za-z0-9 ._()-]{0,99}\.xls[xm]$"
+CONFIG_FOLDER = "input/stock-bot"  # the stock bot settings that the page uploads
 
 # A message "job:<type>" on WorkQueue runs that type of job.
 JOB_PREFIX = "job:"
 JOB_TYPES = [
-    "lambda-1", "lambda-2", "format-orders", "sales-chart", "pivot-summary", "run-macro",
-    "stock-bot",
+    "hello-one-zip", "hello-two-zip", "format-orders", "sales-chart", "pivot-summary",
+    "run-macro", "stock-bot",
 ]
+# Before V2.5, two types had other names. Failed jobs in DeadLetterQueue still use
+# them, so the workflow accepts both.
+OLD_JOB_TYPES = {"lambda-1": "hello-one-zip", "lambda-2": "hello-two-zip"}
 
 # Files that Windows, Google Drive and Python add, which AWS doesn't need
 JUNK = ["desktop.ini", "**/desktop.ini", "__pycache__"]
@@ -139,10 +143,12 @@ class JobTypes(Construct):
         )
 
         starts = {
-            "lambda-1": self.lambda_job("Lambda1", "Run Lambda 1", "hello", "Lambda 1"),
-            "lambda-2": self.lambda_job("Lambda2", "Run Lambda 2", "hello", "Lambda 2"),
+            # The first name is only used inside CDK. A new one there would also
+            # replace the Lambda's role and logs, so these keep their old names.
+            "hello-one-zip": self.lambda_job("Lambda1", "hello-one-zip", "hello"),
+            "hello-two-zip": self.lambda_job("Lambda2", "hello-two-zip", "hello"),
             "format-orders": self.lambda_job(
-                "Lambda3", "Run Lambda 3", "format_orders", "Lambda 3"
+                "Lambda3", "format-table-zip", "format_orders"
             ),
             "sales-chart": self.fargate_job(),
             "pivot-summary": self.ec2_job(),
@@ -154,6 +160,11 @@ class JobTypes(Construct):
             choice.when(
                 sfn.Condition.string_equals("$.message", JOB_PREFIX + job_type), start
             )
+        for old_type, job_type in OLD_JOB_TYPES.items():
+            choice.when(
+                sfn.Condition.string_equals("$.message", JOB_PREFIX + old_type),
+                starts[job_type],
+            )
 
     def allow_job_files(self, role: iam.IGrantable) -> None:
         """Let a job read the input files and write output files, nothing more."""
@@ -161,7 +172,7 @@ class JobTypes(Construct):
         self.bucket.grant_put(role, "outputs/*")
 
     def lambda_job(
-        self, construct_id: str, step: str, module: str, lambda_name: str
+        self, construct_id: str, name: str, module: str
     ) -> sfn.IChainable:
         source = JOBS_DIR / module
         if (source / "requirements.txt").exists():
@@ -179,6 +190,7 @@ class JobTypes(Construct):
         function = lambda_.Function(
             self,
             construct_id,
+            function_name=name,
             runtime=lambda_.Runtime.PYTHON_3_13,
             handler=f"{module}.handler",
             code=code,
@@ -186,16 +198,16 @@ class JobTypes(Construct):
             memory_size=256,
             log_group=one_week_logs(self, f"{construct_id}Logs"),
             environment={
-                "LAMBDA_NAME": lambda_name,
+                "LAMBDA_NAME": name,
                 "DATA_BUCKET": self.bucket.bucket_name,
                 "INPUT_KEY": INPUT_KEY,
             },
         )
         self.allow_job_files(function)
-        return self.run_lambda(step, function)
+        return self.run_lambda(name, function)
 
     def container_lambda(
-        self, construct_id: str, module: str, allowed: dict[str, str]
+        self, construct_id: str, name: str, module: str, allowed: dict[str, str]
     ) -> lambda_.Function:
         """A Lambda for a program that is too big for an ordinary one.
 
@@ -204,6 +216,7 @@ class JobTypes(Construct):
         function = lambda_.DockerImageFunction(
             self,
             construct_id,
+            function_name=name,
             code=lambda_.DockerImageCode.from_image_asset(
                 str(JOBS_DIR / module),
                 exclude=JUNK,
@@ -223,10 +236,10 @@ class JobTypes(Construct):
             )
         return function
 
-    def run_lambda(self, step: str, function: lambda_.IFunction) -> sfn.IChainable:
+    def run_lambda(self, name: str, function: lambda_.IFunction) -> sfn.IChainable:
         run = tasks.LambdaInvoke(
             self,
-            step,
+            f"Run {name}",
             lambda_function=function,
             retry_on_service_exceptions=False,
             result_path=sfn.JsonPath.DISCARD,
@@ -450,12 +463,15 @@ class JobTypes(Construct):
         # A macro can do anything that this Lambda can do. So its role is narrower
         # than the other jobs' roles: it can't list or delete any files.
         function = self.container_lambda(
-            "Lambda4", "run_macro", {"s3:GetObject": "input", "s3:PutObject": "outputs"}
+            "Lambda4",
+            "run-macro-container",
+            "run_macro",
+            {"s3:GetObject": "input", "s3:PutObject": "outputs"},
         )
 
         run = tasks.LambdaInvoke(
             self,
-            "Run Lambda 4",
+            "Run run-macro-container",
             lambda_function=function,
             retry_on_service_exceptions=False,
             # The Lambda returns an error text, which is empty if the macro worked.
@@ -474,7 +490,14 @@ class JobTypes(Construct):
         return run.next(worked)
 
     def stock_bot_job(self) -> sfn.IChainable:
-        # The bot reads a web page, not an input file. It isn't in the VPC, so it can
-        # reach the internet. If it stops early, it raises its own error.
-        function = self.container_lambda("Lambda5", "stock_bot", {"s3:PutObject": "outputs"})
-        return self.run_lambda("Run Lambda 5", function)
+        # The bot reads a web page, and its settings if the page uploaded some. It isn't
+        # in the VPC, so it can reach the internet. If it stops early, it raises its
+        # own error.
+        name = "stock-bot-container"
+        function = self.container_lambda(
+            "Lambda5",
+            name,
+            "stock_bot",
+            {"s3:GetObject": CONFIG_FOLDER, "s3:PutObject": "outputs"},
+        )
+        return self.run_lambda(name, function)

@@ -65,7 +65,7 @@ export default function InputFile({ inputs, value, onChange, onUpload }) {
       </div>
       <p role="status" className={state.bad ? "error" : "muted"}>
         {state.text ||
-          "Excel (.xlsx or .xlsm). Lambda 3, Fargate and EC2 need the columns Order ID, " +
+          "Excel (.xlsx or .xlsm). format-table-zip, Fargate and EC2 need the columns Order ID, " +
             "Product, Status and Value."}
       </p>
     </div>

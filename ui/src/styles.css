@@ -65,18 +65,30 @@ select { flex: 1; min-width: 0; padding: 0.55rem; font: inherit; border: 1px sol
 .paging-buttons { display: flex; align-items: center; gap: 0.75rem; margin-left: auto; }
 #live-flow h2 { scroll-margin-top: 2rem; }
 #live-flow h2:focus { outline: none; }
-.flow-jobs { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 0.5rem; margin-bottom: 1rem; max-height: none; }
-.flow-jobs li { display: block; border: 1px solid var(--line); border-left: 6px solid; border-radius: 8px; padding: 0.45rem 0.75rem; font-size: 0.92rem; }
-.flow-jobs li > * { display: block; }
+.flow-job { border: 1px solid var(--line); border-left: 6px solid var(--accent); border-radius: 8px; padding: 0.45rem 0.75rem; margin-bottom: 1rem; overflow-wrap: anywhere; }
+.flow-job > * { display: block; }
 .flow-map { display: block; width: 100%; min-width: 960px; height: auto; }
-.flow-map marker path { fill: var(--muted); }
+.flow-map marker { fill: var(--muted); }
+.flow-map marker.passed, .flow-map marker.now { fill: var(--accent); }
+.flow-map marker.failed { fill: var(--bad); }
 .flow-box { fill: var(--muted); fill-opacity: 0.08; stroke: var(--line); stroke-width: 1.5; }
-.flow-box.lit { fill-opacity: 0.16; stroke-width: 3; }
-.flow-name, .flow-role { text-anchor: middle; fill: var(--text); }
+.flow-box.passed, .flow-box.now { fill: var(--accent); fill-opacity: 0.14; stroke: var(--accent); stroke-width: 2; }
+.flow-box.now { fill-opacity: 0.3; stroke-width: 4; }
+.flow-box.failed { fill: var(--bad); fill-opacity: 0.16; stroke: var(--bad); stroke-width: 3; }
+.flow-name, .flow-role, .flow-status { text-anchor: middle; fill: var(--text); }
 .flow-name { font-size: 13px; font-weight: 700; }
 .flow-role { font-size: 11px; fill: var(--muted); }
-.flow-status { font-size: 11px; font-weight: 600; fill: var(--text); }
-.flow-label { font-size: 11px; fill: var(--muted); }
-.flow-arrow { fill: none; stroke: var(--muted); stroke-width: 1.4; }
-.flow-lit-arrow { fill: none; stroke-width: 4; }
+.flow-status { font-size: 11.5px; font-weight: 600; }
+.flow-arrow path { fill: none; stroke: var(--muted); stroke-width: 1.4; }
+.flow-arrow text { font-size: 11px; fill: var(--muted); }
+.flow-arrow.passed path, .flow-arrow.now path { stroke: var(--accent); stroke-width: 3; }
+.flow-arrow.failed path { stroke: var(--bad); stroke-width: 3; }
+.flow-arrow.passed text, .flow-arrow.now text, .flow-arrow.failed text { fill: var(--text); font-weight: 600; }
+.job-row { cursor: pointer; }
+.job-row:hover, .on-map { background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.on-map td:first-child { box-shadow: inset 4px 0 var(--accent); }
+.job-row td:first-child { padding-left: 0.75rem; }
+button.link { padding: 0; border: 0; background: none; color: var(--accent); text-align: left; }
+.config-file { margin-bottom: 1rem; }
+.config-file p { margin: 0.25rem 0 0.5rem; overflow-wrap: anywhere; }
 @media (max-width: 700px) { .grid { grid-template-columns: minmax(0, 1fr); } }

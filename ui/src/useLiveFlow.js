@@ -1,47 +1,23 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { callApi } from "./api.js";
-import { CLICKED, COLOURS } from "./flowMap.js";
+import * as paths from "./paths.js";
 
 const POLL_MS = 1500;
 const STEP_MS = 600; // how long each stage stays on the map, so quick ones can be seen
-const RECENT_MS = 20 * 60 * 1000;
-
-const isMoving = (job) => job.active || job.shown < job.trail.length - 1;
-
-// Give a new job a free colour. When all are used, the oldest finished job makes room.
-// A retried job leaves the map, because its message has left the dead-letter queue.
-function addJob(jobs, { id, message, clicked, replaces }) {
-  let kept = jobs.filter((job) => job.id !== replaces);
-  if (kept.some((job) => job.id === id)) return kept;
-  if (kept.length >= COLOURS.length) {
-    const leaving = kept.find((job) => !isMoving(job)) ?? (clicked ? kept[0] : null);
-    if (!leaving) return kept;
-    kept = kept.filter((job) => job !== leaving);
-  }
-  const slot = COLOURS.findIndex((_, index) => !kept.some((job) => job.slot === index));
-  const start = clicked ? [CLICKED] : [];
-  return [...kept, { id, message, slot, start, trail: start, shown: 0, active: true }];
-}
 
 export function useLiveFlow(pageKey, { onFinished, onKeyRefused }) {
-  const [jobs, setJobs] = useState([]);
+  const [state, setState] = useState(paths.EMPTY);
   const [error, setError] = useState("");
   const handlers = useRef({});
   handlers.current = { onFinished, onKeyRefused };
 
-  const follow = useCallback((job) => setJobs((now) => addJob(now, { ...job, clicked: true })), []);
+  const addStarted = useCallback((job) => setState((now) => paths.addStarted(now, job)), []);
+  const addNews = useCallback((news) => setState((now) => paths.addNews(now, news)), []);
+  const select = useCallback((id) => setState((now) => paths.select(now, id)), []);
+  const clear = useCallback(() => setState(paths.clear), []);
 
-  // Also follow jobs that are already running, such as scheduled ones.
-  const followRunning = useCallback((running) => {
-    const recent = running.filter((row) => Date.now() - new Date(row.updated_at) < RECENT_MS);
-    setJobs((now) =>
-      recent.reduce((all, row) => addJob(all, { id: row.job_id, message: row.message }), now),
-    );
-  }, []);
-
-  const clearFinished = useCallback(() => setJobs((now) => now.filter(isMoving)), []);
-
-  const activeIds = jobs.filter((job) => job.active).map((job) => job.id).join(",");
+  // Running jobs move every few seconds, so ask about them more often than the list.
+  const activeIds = paths.idsToAsk(state).join(",");
   useEffect(() => {
     if (!pageKey || !activeIds) return;
     let stopped = false;
@@ -52,20 +28,7 @@ export function useLiveFlow(pageKey, { onFinished, onKeyRefused }) {
           const answer = await callApi(pageKey, `flow?job_ids=${encodeURIComponent(activeIds)}`);
           if (stopped) return;
           setError("");
-          setJobs((now) =>
-            now.map((job) => {
-              const news = answer.jobs.find((item) => item.job_id === job.id);
-              if (!news) return job;
-              const trail = [...job.start, ...news.trail];
-              return {
-                ...job,
-                trail,
-                shown: Math.min(job.shown, trail.length - 1),
-                active: news.active,
-                error: news.error,
-              };
-            }),
-          );
+          addNews(answer.jobs);
           if (answer.jobs.some((job) => !job.active)) handlers.current.onFinished();
         } catch (problem) {
           if (stopped) return;
@@ -81,26 +44,26 @@ export function useLiveFlow(pageKey, { onFinished, onKeyRefused }) {
       stopped = true;
       clearTimeout(timer);
     };
-  }, [pageKey, activeIds]);
+  }, [pageKey, activeIds, addNews]);
 
-  const behind = jobs.some((job) => job.shown < job.trail.length - 1);
+  const ticking = paths.needsTick(state);
   useEffect(() => {
-    if (!behind) return;
-    const timer = setInterval(
-      () =>
-        setJobs((now) =>
-          now.map((job) =>
-            job.shown < job.trail.length - 1 ? { ...job, shown: job.shown + 1 } : job,
-          ),
-        ),
-      STEP_MS,
-    );
+    if (!ticking) return;
+    const timer = setInterval(() => setState(paths.tick), STEP_MS);
     return () => clearInterval(timer);
-  }, [behind]);
+  }, [ticking]);
 
   useEffect(() => {
-    if (!pageKey) setJobs([]);
+    if (!pageKey) setState(paths.EMPTY);
   }, [pageKey]);
 
-  return { jobs, error, follow, followRunning, clearFinished, isMoving };
+  return {
+    job: paths.shownJob(state),
+    selected: state.selected,
+    error,
+    addStarted,
+    addNews,
+    select,
+    clear,
+  };
 }

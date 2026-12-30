@@ -1,4 +1,4 @@
-"""Lambda 4: run the macro btn_run_macro in an .xlsm file, with LibreOffice.
+"""run-macro-container: run the macro btn_run_macro in an .xlsm file, with LibreOffice.
 
 To try a file on your own computer first, without AWS (needs Docker Desktop):
   docker build -t run-macro jobs/run_macro

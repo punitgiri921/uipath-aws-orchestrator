@@ -22,13 +22,13 @@ from tests.unit.conftest import allowed_actions, only_id
 ORDERS_FILE = ROOT / "sample_data" / "orders.xlsx"
 MACRO_FILE = ROOT / "tests" / "files" / "macro.xlsm"
 FIRST_STEPS = {
-    "job:lambda-1": "Run Lambda 1",
-    "job:lambda-2": "Run Lambda 2",
-    "job:format-orders": "Run Lambda 3",
+    "job:hello-one-zip": "Run hello-one-zip",
+    "job:hello-two-zip": "Run hello-two-zip",
+    "job:format-orders": "Run format-table-zip",
     "job:sales-chart": "Run Fargate task",
     "job:pivot-summary": "Send EC2 command",
-    "job:run-macro": "Run Lambda 4",
-    "job:stock-bot": "Run Lambda 5",
+    "job:run-macro": "Run run-macro-container",
+    "job:stock-bot": "Run stock-bot-container",
 }
 
 
@@ -56,12 +56,20 @@ def test_job_type_chooses_the_branch(steps: dict, message: str, step: str) -> No
     assert next_step(steps, message) == step
 
 
+@pytest.mark.parametrize(
+    "message, step",
+    [("job:lambda-1", "Run hello-one-zip"), ("job:lambda-2", "Run hello-two-zip")],
+)
+def test_a_retry_of_a_job_from_before_v25_still_works(steps, message, step) -> None:
+    assert next_step(steps, message) == step
+
+
 @pytest.mark.parametrize("message", ["hello", "Scheduled job", "please fail"])
 def test_plain_text_still_goes_to_the_first_worker(steps: dict, message: str) -> None:
     assert next_step(steps, message) == "Run worker"
 
 
-@pytest.mark.parametrize("message", ["job:lambda-9", "job:", "job:lambda-1 "])
+@pytest.mark.parametrize("message", ["job:lambda-9", "job:", "job:hello-one-zip ", "job:lambda-1 "])
 def test_unknown_type_goes_to_dead_letter_queue(steps: dict, message: str) -> None:
     assert next_step(steps, message) == "Unknown job type"
     unknown = steps["Unknown job type"]
@@ -85,7 +93,10 @@ def test_failed_step_goes_to_dead_letter_queue(steps: dict, step: str) -> None:
 
 @pytest.mark.parametrize(
     "step",
-    ["Run Lambda 1", "Run Lambda 2", "Run Lambda 3", "Run Fargate task", "Run Lambda 5"],
+    [
+        "Run hello-one-zip", "Run hello-two-zip", "Run format-table-zip",
+        "Run Fargate task", "Run stock-bot-container",
+    ],
 )
 def test_finished_job_is_marked_done(steps: dict, step: str) -> None:
     assert steps[step]["ResultPath"] is None  # keeps the job's details
@@ -134,7 +145,7 @@ def test_workflow_waits_for_the_ec2_command(steps: dict) -> None:
 
 
 def test_failed_macro_goes_to_dead_letter_queue_with_its_own_error(steps: dict) -> None:
-    run = steps["Run Lambda 4"]
+    run = steps["Run run-macro-container"]
     assert run["ResultSelector"] == {"Error.$": "$.Payload.error"}
     assert run["ResultPath"] == "$.failure"  # where the next steps look for an error
     assert run["Next"] == "Macro worked?"
@@ -185,9 +196,12 @@ def test_jobs_can_only_read_input_and_write_outputs(template: Template) -> None:
 @pytest.mark.parametrize(
     "role_name, allowed",
     [
-        # An uploaded macro can do anything that Lambda 4 can do.
+        # An uploaded macro can do anything that run-macro-container can do.
         ("JobTypesLambda4ServiceRole", {"s3:GetObject": "input", "s3:PutObject": "outputs"}),
-        ("JobTypesLambda5ServiceRole", {"s3:PutObject": "outputs"}),
+        (
+            "JobTypesLambda5ServiceRole",
+            {"s3:GetObject": "input/stock-bot", "s3:PutObject": "outputs"},
+        ),
     ],
 )
 def test_container_lambdas_can_do_nothing_else(
@@ -221,6 +235,21 @@ def test_container_lambdas_have_enough_time_and_memory(template: Template) -> No
         },
         2,
     )
+
+
+def test_the_five_lambdas_have_their_own_names(template: Template) -> None:
+    names = {
+        name: function["Properties"].get("PackageType", "Zip")
+        for function in template.find_resources("AWS::Lambda::Function").values()
+        if (name := function["Properties"].get("FunctionName"))
+    }
+    assert names == {
+        "hello-one-zip": "Zip",
+        "hello-two-zip": "Zip",
+        "format-table-zip": "Zip",
+        "run-macro-container": "Image",
+        "stock-bot-container": "Image",
+    }
 
 
 def test_nothing_can_connect_to_the_network(template: Template) -> None:
@@ -310,7 +339,7 @@ def test_fargate_task_is_small(template: Template) -> None:
     )
 
 
-@pytest.mark.parametrize("name", ["Lambda 1", "Lambda 2"])
+@pytest.mark.parametrize("name", ["hello-one-zip", "hello-two-zip"])
 def test_hello_functions_share_code_but_have_their_own_name(
     template: Template, name: str
 ) -> None:
@@ -335,7 +364,7 @@ def orders() -> bytes:
     return ORDERS_FILE.read_bytes()
 
 
-def lambda_module(load, path: str, orders: bytes, name: str = "Lambda 3"):
+def lambda_module(load, path: str, orders: bytes, name: str = "format-table-zip"):
     module = load(
         JOBS_DIR / path, DATA_BUCKET="data", INPUT_KEY=INPUT_KEY, LAMBDA_NAME=name
     )
@@ -350,7 +379,7 @@ def test_sample_orders_have_the_agreed_columns_and_statuses() -> None:
     assert frame["Order ID"].is_unique
 
 
-@pytest.mark.parametrize("name", ["Lambda 1", "Lambda 2"])
+@pytest.mark.parametrize("name", ["hello-one-zip", "hello-two-zip"])
 def test_hello_reads_the_orders_and_saves_a_greeting(load, orders, name) -> None:
     hello = lambda_module(load, "hello/hello.py", orders, name)
     hello.handler({"job_id": "abc", "message": "job:x"}, None)

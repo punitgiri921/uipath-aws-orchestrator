@@ -1,27 +1,42 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { callApi, uploadInput } from "./api.js";
+import ConfigFile from "./ConfigFile.jsx";
 import InputFile from "./InputFile.jsx";
 import LiveFlow from "./LiveFlow.jsx";
 import { useLiveFlow } from "./useLiveFlow.js";
 
 const JOB_TYPES = [
-  { id: "lambda-1", name: "Lambda 1", about: "Says hello from Lambda 1" },
-  { id: "lambda-2", name: "Lambda 2", about: "Says hello from Lambda 2" },
-  { id: "format-orders", name: "Lambda 3", about: "Formats the orders table in Excel" },
+  { id: "hello-one-zip", name: "hello-one-zip", about: "Says hello" },
+  { id: "hello-two-zip", name: "hello-two-zip", about: "Says hello too" },
+  { id: "format-orders", name: "format-table-zip", about: "Formats the orders table in Excel" },
   { id: "sales-chart", name: "Fargate", about: "Draws the sales by product chart" },
   { id: "pivot-summary", name: "EC2", about: "Builds the pivot summary sheet" },
-  { id: "stock-bot", name: "Stock bot", about: "Reads prices from a stock practice page" },
+  { id: "stock-bot", name: "stock-bot-container", about: "Reads prices from a stock practice page" },
 ];
-const NO_INPUT = "stock-bot"; // the one job type that doesn't read the input file
-const MACRO_JOB = { id: "run-macro", name: "Excel macro", about: "Runs btn_run_macro" };
+const STOCK_BOT = "stock-bot"; // the one job type that reads settings, not the input file
+const MACRO_JOB = {
+  id: "run-macro",
+  name: "run-macro-container",
+  about: "Runs the Excel macro btn_run_macro",
+};
+// Jobs from before V2.5 have these types.
+const OLD_TYPES = { "job:lambda-1": "job:hello-one-zip", "job:lambda-2": "job:hello-two-zip" };
 const PAGE_SIZES = [5, 10, 20, 50]; // the API accepts these sizes only
 const REFRESH_MS = 5000;
 const KEY_NAME = "orchestrator.pageKey";
 const SAMPLE_ONLY = { files: ["orders.xlsx"], default: "orders.xlsx" };
 
 function jobName(message) {
-  const type = [...JOB_TYPES, MACRO_JOB].find(({ id }) => message === `job:${id}`);
+  const now = OLD_TYPES[message] ?? message;
+  const type = [...JOB_TYPES, MACRO_JOB].find(({ id }) => now === `job:${id}`);
   return type ? `${type.name}: ${type.about}` : message;
+}
+
+function inputText(job) {
+  if (job.message !== `job:${STOCK_BOT}`)
+    return job.input_key && `Input: ${job.input_key.replace("input/", "")}`;
+  const own = job.input_key?.endsWith(".json");
+  return `Config: ${own ? job.input_key.split("/").pop() : "built-in"}`;
 }
 
 function KeyForm({ onSave, error }) {
@@ -59,13 +74,18 @@ function KeyForm({ onSave, error }) {
 function RunForm({ onRun, busy, inputs, onUpload }) {
   const [type, setType] = useState(JOB_TYPES[0].id);
   const [file, setFile] = useState(inputs.default);
+  const [config, setConfig] = useState(null); // the stock bot's own settings
   const canHaveMacro = file.endsWith(".xlsm");
   return (
     <form
       className="card"
       onSubmit={(event) => {
         event.preventDefault();
-        onRun(type, file);
+        onRun(
+          type === STOCK_BOT
+            ? { job_type: type, ...(config && { config: config.text }) }
+            : { job_type: type, input_file: file },
+        );
       }}
     >
       <h2>Run a job</h2>
@@ -92,11 +112,7 @@ function RunForm({ onRun, busy, inputs, onUpload }) {
           </label>
         ))}
       </fieldset>
-      {type === NO_INPUT && (
-        <p className="muted">
-          This job opens a web page in a browser. It doesn't use the input file.
-        </p>
-      )}
+      {type === STOCK_BOT && <ConfigFile value={config} onChange={setConfig} />}
       <button disabled={busy}>Run job</button>
       <section className="macro">
         <h3>Excel macro</h3>
@@ -108,7 +124,7 @@ function RunForm({ onRun, busy, inputs, onUpload }) {
         <button
           type="button"
           disabled={busy || !canHaveMacro}
-          onClick={() => onRun(MACRO_JOB.id, file)}
+          onClick={() => onRun({ job_type: MACRO_JOB.id, input_file: file })}
         >
           Run macro
         </button>
@@ -193,7 +209,7 @@ function Paging({ data, view, onView }) {
   );
 }
 
-function JobsList({ data, view, onView }) {
+function JobsList({ data, view, onView, onMap, onSelect }) {
   const [open, setOpen] = useState(true);
   const { jobs, total } = data;
   return (
@@ -221,12 +237,16 @@ function JobsList({ data, view, onView }) {
               </thead>
               <tbody>
                 {jobs.map((job) => (
-                  <tr key={job.job_id}>
+                  <tr
+                    key={job.job_id}
+                    className={job.job_id === onMap ? "job-row on-map" : "job-row"}
+                    onClick={(event) => event.target.closest("a") || onSelect(job.job_id)}
+                  >
                     <td>
-                      {jobName(job.message)}
-                      {job.input_key && job.message !== `job:${NO_INPUT}` && (
-                        <div className="muted">Input: {job.input_key.replace("input/", "")}</div>
-                      )}
+                      <button className="link" aria-label={`Show on the map: ${jobName(job.message)}`}>
+                        {jobName(job.message)}
+                      </button>
+                      <div className="muted">{inputText(job)}</div>
                     </td>
                     <td>
                       <span className={`status ${job.status.replace(" ", "-")}`}>{job.status}</span>
@@ -284,19 +304,19 @@ export default function App() {
     onFinished: () => refreshRef.current(),
     onKeyRefused: showError,
   });
-  const { followRunning } = flow;
+  const { addNews } = flow;
 
   const refresh = useCallback(async () => {
     try {
       const answer = await callApi(pageKey, `jobs?page=${view.page}&page_size=${view.size}`);
       if (latestView.current !== view) return; // another page was chosen in the meantime
       setData(answer);
-      followRunning(answer.running);
+      addNews(answer.paths);
       setError("");
     } catch (problem) {
       showError(problem);
     }
-  }, [pageKey, view, showError, followRunning]);
+  }, [pageKey, view, showError, addNews]);
   refreshRef.current = refresh;
 
   const loadInputs = useCallback(async () => {
@@ -337,11 +357,13 @@ export default function App() {
     setNotice("");
     try {
       const { job_id: id } = await callApi(pageKey, path, body);
-      setNotice(done);
-      flow.follow({ id, message, replaces: body.job_id }); // only a retry sends a job_id
-      const calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
-      flowHeading.current?.focus({ preventScroll: true });
-      flowHeading.current?.scrollIntoView({ behavior: calm ? "auto" : "smooth" });
+      setNotice(flow.selected ? `${done} The map stays on the job you chose.` : done);
+      flow.addStarted({ id, message });
+      if (!flow.selected) {
+        const calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
+        flowHeading.current?.focus({ preventScroll: true });
+        flowHeading.current?.scrollIntoView({ behavior: calm ? "auto" : "smooth" });
+      }
       await refresh();
     } catch (problem) {
       if (problem.status === 403) forgetKey(problem.message);
@@ -366,13 +388,8 @@ export default function App() {
           busy={busy}
           inputs={inputs}
           onUpload={upload}
-          onRun={(type, file) =>
-            send(
-              "run",
-              { job_type: type, input_file: file },
-              `job:${type}`,
-              "Job added to the work queue.",
-            )
+          onRun={(body) =>
+            send("run", body, `job:${body.job_type}`, "Job added to the work queue.")
           }
         />
         {data ? (
@@ -392,7 +409,15 @@ export default function App() {
           <p className="muted">Loading jobs…</p>
         )}
         <LiveFlow flow={flow} jobName={jobName} headingRef={flowHeading} />
-        {data && <JobsList data={data} view={view} onView={setView} />}
+        {data && (
+          <JobsList
+            data={data}
+            view={view}
+            onView={setView}
+            onMap={flow.job?.id}
+            onSelect={flow.select}
+          />
+        )}
       </div>
     </main>
   );

@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from urllib.parse import quote
+from uuid import uuid4
 
 import boto3
 from boto3.dynamodb.conditions import Attr
@@ -49,6 +50,8 @@ MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 # These names are safe in the EC2 job's shell command. PivotDocument in jobs.py
 # checks the same pattern.
 INPUT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._()-]{0,99}\.xls[xm]")
+CONFIG_FOLDER = "input/stock-bot/"  # the same folder as in jobs.py
+MAX_CONFIG_BYTES = 20 * 1024  # the built-in one is under 1 KB
 CONTENT_TYPES = {
     "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     "xlsm": "application/vnd.ms-excel.sheet.macroEnabled.12",
@@ -114,11 +117,38 @@ def check_input_name(name):
     return name
 
 
+def save_config(text):
+    """Check the stock bot settings and save them for one job. Return their S3 key.
+
+    The bot checks each setting itself, and its log says what is wrong.
+    """
+    if not isinstance(text, str) or len(text) > MAX_CONFIG_BYTES:
+        raise ApiError(400, f"The config must be under {MAX_CONFIG_BYTES // 1024} KB.")
+    try:
+        config, content = json.loads(text), text.encode()
+    except (ValueError, RecursionError):
+        raise ApiError(400, "The config isn't valid JSON.") from None
+    if not isinstance(config, dict):
+        raise ApiError(400, "The config must be a JSON object: { ... }.")
+    # A file:// address would let the browser open files inside the Lambda.
+    if not re.match(r"https?://", str(config.get("url")), re.IGNORECASE):
+        raise ApiError(400, 'The config needs a "url" that starts with https:// or http://.')
+    # Each job gets its own file, so a later upload can't change a waiting job.
+    key = f"{CONFIG_FOLDER}config-{now():%Y%m%d-%H%M%S}-{uuid4().hex[:8]}.json"
+    s3.put_object(
+        Bucket=DATA_BUCKET, Key=key, Body=content, ContentType="application/json"
+    )
+    return key
+
+
 def run(event):
     body = read_body(event)
     job_type = body.get("job_type")
     if job_type not in JOB_TYPES:
         raise ApiError(400, f"job_type must be one of: {', '.join(JOB_TYPES)}")
+    if job_type == "stock-bot":  # It has settings, not an input file.
+        key = save_config(body["config"]) if "config" in body else None
+        return 202, {"job_id": start_job(f"job:{job_type}", key)}
     name = check_input_name(body.get("input_file", DEFAULT_INPUT))
     if job_type == "run-macro" and not name.endswith(".xlsm"):
         raise ApiError(400, "Choose an .xlsm file. Other files can't have a macro.")
@@ -228,7 +258,7 @@ def read_paging(event):
 
 
 def list_jobs(event):
-    """One page of the jobs, newest first, and every running or failed job."""
+    """One page of the jobs, newest first, their paths, and every failed job."""
     page, size = read_paging(event)
     rows, answer = [], {}
     while True:
@@ -238,17 +268,17 @@ def list_jobs(event):
         rows += answer["Items"]
         if "LastEvaluatedKey" not in answer:
             break
-    # The page has no use for execution IDs, and they contain the AWS account ID.
-    rows = [
-        {name: value for name, value in row.items() if name != "execution_id"}
-        for row in rows
-    ]
     rows.sort(key=lambda row: (row["updated_at"], row["job_id"]), reverse=True)
 
     last_page = max(1, math.ceil(len(rows) / size))
     page = min(page, last_page)
     shown = rows[(page - 1) * size : page * size]
+    running = [row for row in rows if row["status"] == "in progress"]
     add_files(shown)
+    paths = job_paths(shown + running[:MAX_FLOWS])
+    # The page has no use for execution IDs, and they contain the AWS account ID.
+    for row in rows:
+        row.pop("execution_id", None)
 
     oldest = (now() - timedelta(days=DEAD_LETTER_DAYS)).isoformat()
     return 200, {
@@ -256,13 +286,41 @@ def list_jobs(event):
         "total": len(rows),
         "page": page,
         "page_size": size,
-        "running": [row for row in rows if row["status"] == "in progress"],
+        "paths": paths,
         "dead_letters": [
             row
             for row in rows
             if row["status"] == "failed" and row["updated_at"] > oldest
         ],
     }
+
+
+finished_paths = {}  # a finished job's path doesn't change, so read it only once
+
+
+def job_path(job):
+    """Return a job's path, or None if AWS can't give its history right now."""
+    job_id = job["job_id"]
+    if path := finished_paths.get(job_id):
+        return path
+    try:
+        path = job_flow(job)
+    except ClientError:  # The list still works without it, and asks again soon.
+        logger.exception("Couldn't read the path of job %s", job_id)
+        return None
+    if not path["active"] and job["status"] != "in progress":
+        if len(finished_paths) >= 1000:
+            finished_paths.clear()
+        finished_paths[job_id] = path
+    return path
+
+
+def job_paths(jobs):
+    """Return the path of each job, oldest first. The page keeps them for the map."""
+    jobs = {job["job_id"]: job for job in jobs}.values()
+    jobs = sorted(jobs, key=lambda job: (job["updated_at"], job["job_id"]))
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        return list(filter(None, pool.map(job_path, jobs)))
 
 
 def job_flow(job):

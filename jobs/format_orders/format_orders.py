@@ -1,4 +1,4 @@
-"""Lambda 3: turn the plain orders sheet into a formatted table."""
+"""format-table-zip: turn the plain orders sheet into a formatted table."""
 
 import io
 import os

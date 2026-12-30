@@ -1,4 +1,4 @@
-"""Lambda 1 and Lambda 2: say hello, and show that the input file can be read.
+"""hello-one-zip and hello-two-zip: say hello, and show that the input file can be read.
 
 Both functions run this same file. LAMBDA_NAME tells each one who it is.
 """

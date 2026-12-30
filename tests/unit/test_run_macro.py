@@ -1,4 +1,4 @@
-"""Lambda 4 for real: its container, LibreOffice and a macro. Needs Docker.
+"""run-macro-container for real: its container, LibreOffice and a macro. Needs Docker.
 
 tests/files/macro.xlsm was made with Excel. Cell F1 tells its macro what to do. The
 same code is in macro.bas beside it, so you can read it without Excel. The tests need

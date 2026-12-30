@@ -1,6 +1,7 @@
-"""Lambda 5 for real: its container, a browser and the stock price bot. Needs Docker.
+"""stock-bot-container for real: its container, a browser and the stock price bot.
 
-The bot opens tests/files/stock_page.html here, so this test doesn't use the internet.
+This needs Docker. The bot opens tests/files/stock_page.html here, so this test doesn't
+use the internet.
 """
 
 import json
@@ -26,6 +27,7 @@ JOBS = {
     "cannot-save": {"results_file": "/app/results.xlsx"},
     "never-ends": {"reading_interval_seconds": 600},
     "works-again": {},
+    "own-config": {},
 }
 
 # Runs in the container: the real handler, with a folder in place of S3.
@@ -38,6 +40,9 @@ sys.path.insert(0, "/tmp/app")
 import stock_bot
 
 class Folder:
+    def get_object(self, Bucket, Key):
+        return {"Body": open(f"/files/{Key}", "rb")}
+
     def upload_file(self, source, bucket, key):
         Path("/files", key).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(source, f"/files/{key}")
@@ -46,9 +51,14 @@ stock_bot.s3 = Folder()
 settings, errors = json.loads(Path("/app/config.json").read_text()), {}
 for job, changes in json.loads(sys.argv[1]).items():
     Path("/tmp/app/config.json").write_text(json.dumps(settings | changes))
+    event = {"job_id": job, "input_key": "input/orders.xlsx"}
+    if job == "own-config":
+        # The built-in settings are broken here, so only the uploaded ones can work.
+        Path("/tmp/app/config.json").write_text("{}")
+        event["input_key"] = "input/stock-bot/config-1.json"
     stock_bot.LIMIT_SECONDS = 10 if job == "never-ends" else 100
     try:
-        stock_bot.handler({"job_id": job}, None)
+        stock_bot.handler(event, None)
     except Exception as error:
         errors[job] = [type(error).__name__, str(error)]
 mine = ("1", str(os.getpid()))  # the container's first process, and this one
@@ -83,6 +93,10 @@ def jobs(tmp_path_factory) -> SimpleNamespace:
     folder = tmp_path_factory.mktemp("bucket")
     shutil.copy(ROOT / "tests" / "files" / "stock_page.html", folder)
     quick = {"url": PAGE, "reading_interval_seconds": 0.5, "retries": 0}
+    built_in = json.loads((JOBS_DIR / "stock_bot" / "config.json").read_text("utf-8"))
+    own = built_in | quick | {"threshold": "10", "headless": False}
+    (folder / "input" / "stock-bot").mkdir(parents=True)
+    (folder / "input" / "stock-bot" / "config-1.json").write_text(json.dumps(own))
     docker(
         "build", "--quiet", "--platform", "linux/amd64", "--tag", IMAGE,
         str(JOBS_DIR / "stock_bot"),
@@ -124,6 +138,15 @@ def test_bot_reads_the_prices_and_saves_them(jobs, job: str) -> None:
     ]
     assert [row["Decision"] for row in rows] == [None, None, "BUY", None, None, "SELL"]
     assert rows[0]["AlertSent"] == "Yes"  # $69 is below the threshold of $70
+
+
+def test_bot_uses_the_uploaded_settings_and_never_needs_a_screen(jobs) -> None:
+    assert "own-config" not in jobs.result["errors"]
+    file = jobs.outputs / "own-config" / "results.xlsx"
+    header, first, *_ = load_workbook(file).active.values
+    row = dict(zip(header, first))
+    # $69 is above this threshold of $10. The built-in one is $70.
+    assert (row["BelowThreshold"], row["AlertSent"]) == ("No", "No")
 
 
 @pytest.mark.parametrize(

@@ -3,13 +3,22 @@
 import importlib.util
 import json
 import re
+import shutil
+import subprocess
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
 from aws_cdk.assertions import Match, Template
 
-from aws_orchestrator_project.jobs import INPUT_KEY_PATTERN, JOB_TYPES, ROOT
+from aws_orchestrator_project.aws_orchestrator_project_stack import SCHEDULED_MESSAGE
+from aws_orchestrator_project.jobs import (
+    CONFIG_FOLDER,
+    INPUT_KEY_PATTERN,
+    JOB_TYPES,
+    OLD_JOB_TYPES,
+    ROOT,
+)
 from tests.unit.conftest import allowed_actions
 
 # --- The AWS parts ---
@@ -113,7 +122,7 @@ def test_api_can_only_read_histories_of_this_workflow(template: Template) -> Non
     assert ":execution:" in text and workflow in text and text.endswith('":*"]]}')
 
 
-def test_api_can_only_read_outputs_and_add_excel_inputs(template: Template) -> None:
+def test_api_can_only_read_outputs_and_add_inputs_and_settings(template: Template) -> None:
     bucket = data_bucket_id(template)
     statements = [
         statement
@@ -141,6 +150,7 @@ def test_api_can_only_read_outputs_and_add_excel_inputs(template: Template) -> N
             "Resource": [
                 {"Fn::Join": ["", [bucket_arn, "/input/*.xlsx"]]},
                 {"Fn::Join": ["", [bucket_arn, "/input/*.xlsm"]]},
+                {"Fn::Join": ["", [bucket_arn, "/input/stock-bot/*.json"]]},
             ],
         },
     ]
@@ -242,7 +252,7 @@ class FakeTable:
         )
 
     def scan(self, ExclusiveStartKey=0):
-        rows = list(self.rows.values())
+        rows = [dict(row) for row in self.rows.values()]
         end = ExclusiveStartKey + self.page_size
         page = {"Items": rows[ExclusiveStartKey:end]}
         if end < len(rows):
@@ -258,6 +268,11 @@ class FakeS3:
         self.forms = []
         self.lookups = []
         self.links = []
+        self.saved = {}
+
+    def put_object(self, Bucket, Key, Body, ContentType):
+        assert Bucket == "data" and ContentType == "application/json"
+        self.saved[Key] = Body
 
     def get_paginator(self, name):
         assert name == "list_objects_v2"
@@ -370,7 +385,7 @@ def test_run_puts_the_job_on_the_work_queue(api, job_type: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "body", [None, "not json", "[]", {}, {"job_type": "lambda-9"}, {"job_type": ["x"]}]
+    "body", [None, "not json", "[]", {}, {"job_type": "lambda-1"}, {"job_type": ["x"]}]
 )
 def test_run_refuses_an_unknown_type(api, body) -> None:
     status, answer = api.call("POST", "/run", body)
@@ -387,7 +402,7 @@ def test_macro_job_needs_a_file_that_can_have_a_macro(api, chosen) -> None:
 
 def test_run_does_not_overwrite_a_job_that_already_finished(api) -> None:
     api.add_row("new-1", "done")
-    status, _ = api.call("POST", "/run", {"job_type": "lambda-1"})
+    status, _ = api.call("POST", "/run", {"job_type": "hello-one-zip"})
     assert status == 202
     assert api.rows["new-1"]["status"] == "done"
 
@@ -443,14 +458,14 @@ def test_jobs_refuses_a_page_that_cannot_exist(api, query) -> None:
     assert status == 400 and body["error"]
 
 
-def test_running_and_failed_jobs_are_listed_whatever_the_page(api) -> None:
+def test_failed_jobs_and_running_paths_are_sent_whatever_the_page(api) -> None:
     api.add_row("running", "in progress", days_ago=3)
     api.add_row("bad", "failed", days_ago=2)
     for number in range(6):
         api.add_row(f"job-{number}", "done")
     shown, body = jobs_page(api, 1, 5)
     assert not {"running", "bad"} & set(shown)
-    assert [job["job_id"] for job in body["running"]] == ["running"]
+    assert "running" in [path["job_id"] for path in body["paths"]]
     assert [job["job_id"] for job in body["dead_letters"]] == ["bad"]
 
 
@@ -660,7 +675,7 @@ def test_run_sends_the_chosen_file_with_the_job(api) -> None:
 
 
 def test_run_uses_the_sample_when_no_file_is_chosen(api) -> None:
-    api.call("POST", "/run", {"job_type": "lambda-1"})
+    api.call("POST", "/run", {"job_type": "hello-one-zip"})
     [message] = api.sqs.queues["work"]
     assert message["MessageAttributes"]["input_key"]["StringValue"] == "input/orders.xlsx"
 
@@ -669,7 +684,7 @@ def test_run_uses_the_sample_when_no_file_is_chosen(api) -> None:
     "name, expected", [*((name, 400) for name in BAD_NAMES), ("missing.xlsx", 404)]
 )
 def test_run_refuses_a_bad_or_missing_file(api, name, expected) -> None:
-    status, _ = api.call("POST", "/run", {"job_type": "lambda-1", "input_file": name})
+    status, _ = api.call("POST", "/run", {"job_type": "hello-one-zip", "input_file": name})
     assert status == expected
     assert api.sqs.queues["work"] == []
 
@@ -680,6 +695,55 @@ def test_retry_uses_the_same_file(api) -> None:
     api.call("POST", "/retry", {"job_id": "bad"})
     [message] = api.sqs.queues["work"]
     assert message["MessageAttributes"]["input_key"]["StringValue"] == "input/mine.xlsx"
+
+
+# --- Stock bot settings ---
+
+CONFIG = json.dumps({"url": "https://example.com", "threshold": "70"})
+
+
+def test_config_is_saved_for_its_own_job(api) -> None:
+    jobs = [
+        api.call("POST", "/run", {"job_type": "stock-bot", "config": CONFIG})
+        for _ in range(2)
+    ]
+    assert [status for status, _ in jobs] == [202, 202]
+    sent = [
+        message["MessageAttributes"]["input_key"]["StringValue"]
+        for message in api.sqs.queues["work"]
+    ]
+    assert len(set(sent)) == 2  # a later upload can't change a waiting job
+    assert api.s3.saved == {key: CONFIG.encode() for key in sent}
+    for key, (_, body) in zip(sent, jobs):
+        assert re.fullmatch(CONFIG_FOLDER + r"/config-\d{8}-\d{6}-[0-9a-f]{8}\.json", key)
+        assert api.rows[body["job_id"]]["input_key"] == key
+
+
+def test_stock_bot_without_a_config_uses_the_built_in_one(api) -> None:
+    status, _ = api.call("POST", "/run", {"job_type": "stock-bot"})
+    assert status == 202 and api.s3.saved == {}
+    [message] = api.sqs.queues["work"]
+    assert "MessageAttributes" not in message
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        None, {"url": "https://example.com"}, "", "{", "[]", "5", "null", '{"url": "\ud800',
+        "{}", '{"url": 5}', '{"url": "file:///proc/1/environ"}', "[" * 20000,
+        CONFIG + " " * 20 * 1024,
+    ],
+)
+def test_run_refuses_a_bad_config(api, config) -> None:
+    status, body = api.call("POST", "/run", {"job_type": "stock-bot", "config": config})
+    assert status == 400 and body["error"]
+    assert api.sqs.queues["work"] == [] and api.s3.saved == {}
+
+
+def test_page_and_api_have_the_same_config_limit(api) -> None:
+    page = (ROOT / "ui" / "src" / "ConfigFile.jsx").read_text(encoding="utf-8")
+    [limit] = re.findall(r"const MAX_KB = (\d+);", page)
+    assert int(limit) * 1024 == api.module.MAX_CONFIG_BYTES
 
 
 # --- Live flow ---
@@ -714,7 +778,17 @@ def add_execution(api, job_id: str, events: list[dict], status="in progress", **
 def test_flow_shows_the_queue_before_there_is_an_execution(api) -> None:
     api.add_row("new", "in progress")
     [job] = follow(api, "new")
-    assert texts(job) == ["in WorkQueue"] and job["active"]
+    assert texts(job) == ["added the job", "in WorkQueue"] and job["active"]
+
+
+@pytest.mark.parametrize(
+    "message, arrows", [(SCHEDULED_MESSAGE, ["schedule-queue"]), ("sent by hand", [])]
+)
+def test_flow_shows_who_really_added_the_job(api, message, arrows) -> None:
+    api.add_row("new", "in progress", message=message)
+    [job] = follow(api, "new")
+    assert [stage["box"] for stage in job["trail"]] == ["queue"]
+    assert job["trail"][0]["arrows"] == arrows
 
 
 def test_flow_follows_a_job_to_the_end(api) -> None:
@@ -727,7 +801,8 @@ def test_flow_follows_a_job_to_the_end(api) -> None:
     add_execution(api, "chart", events)
     [job] = follow(api, "chart")
     assert texts(job) == [
-        "in WorkQueue", "Step Functions started", "Choice: sales-chart", "Fargate task running",
+        "added the job", "in WorkQueue", "Step Functions started", "Choice: sales-chart",
+        "Fargate task running",
     ]
     assert job["active"] and job["trail"][-1]["box"] == "fargate"
 
@@ -739,20 +814,21 @@ def test_flow_follows_a_job_to_the_end(api) -> None:
 
 
 def test_flow_shows_tries_and_the_dead_letter_queue(api) -> None:
-    events = [*START, *entered("Choose job type", "Run Lambda 1")]
+    events = [*START, *entered("Choose job type", "Run hello-one-zip")]
     for _ in range(3):
         events += [{"type": "TaskScheduled"}, {"type": "TaskFailed"}]
     events += [
         *entered("Send to DeadLetterQueue", "Mark job as failed", "Job failed"),
         {"type": "ExecutionFailed"},
     ]
-    add_execution(api, "bad", events, status="failed", message="job:lambda-1")
+    add_execution(api, "bad", events, status="failed", message="job:hello-one-zip")
     api.rows["bad"]["error"] = "Oh no"
     [job] = follow(api, "bad")
-    assert texts(job)[-3:] == [
-        "Lambda 1 running", "failed, sending to DLQ", "failed, sent to DLQ",
+    assert texts(job)[-4:] == [
+        "Lambda running", "failed, sending to DLQ", "failed, sent to DLQ",
+        "marked as failed",
     ]
-    assert job["trail"][-3]["tries"] == 3
+    assert job["trail"][-4]["tries"] == 3
     assert job["error"] == "Oh no" and not job["active"]
 
 
@@ -760,10 +836,13 @@ def test_flow_shows_tries_and_the_dead_letter_queue(api) -> None:
     "job_type, its_steps, box, text",
     [
         (
-            "run-macro", ["Run Lambda 4", "Macro worked?"],
-            "lambda-4", "LibreOffice: running macro",
+            "run-macro", ["Run run-macro-container", "Macro worked?"],
+            "run-macro-container", "LibreOffice: macro",
         ),
-        ("stock-bot", ["Run Lambda 5"], "lambda-5", "Browser: reading prices"),
+        (
+            "stock-bot", ["Run stock-bot-container"],
+            "stock-bot-container", "Browser: reading prices",
+        ),
     ],
 )
 def test_flow_shows_the_container_lambdas(api, job_type, its_steps, box, text) -> None:
@@ -787,6 +866,26 @@ def test_flow_shows_the_ec2_loop_as_one_step(api) -> None:
     assert texts(job)[-2:] == ["sending SSM command", "EC2 SSM command running"]
 
 
+def test_plain_text_job_is_recorded_by_its_worker(api) -> None:
+    events = [*START, *entered("Choose job type", "Run worker", "Job done")]
+    add_execution(api, "text", events, message="hello")
+    [job] = follow(api, "text")
+    assert job["trail"][-1]["arrows"] == ["first-worker-table"]
+
+
+def test_flow_understands_jobs_from_before_v25(api) -> None:
+    module = flow_module()
+    assert module.OLD_JOB_TYPES == OLD_JOB_TYPES
+    for old, new in module.OLD_STEPS.items():
+        events = [*START, *entered("Choose job type", old, "Mark job as done")]
+        add_execution(api, old, events, message="job:lambda-1")
+        [job] = follow(api, old)
+        box = new.removeprefix("Run ")
+        assert job["trail"][-2]["box"] == box
+        assert job["trail"][-1]["arrows"] == [f"{box}-bucket"]
+        assert "Choice: hello-one-zip" in texts(job)
+
+
 @pytest.mark.parametrize(
     "end, text",
     [
@@ -807,7 +906,7 @@ def test_flow_stops_waiting_for_a_job_that_never_starts(api) -> None:
     assert texts(job)[-1] == "never started" and not job["active"]
 
 
-@pytest.mark.parametrize("status, text", [("done", "done"), ("failed", "failed, sent to DLQ")])
+@pytest.mark.parametrize("status, text", [("done", "done"), ("failed", "marked as failed")])
 def test_flow_uses_the_row_when_the_history_is_gone(api, status, text) -> None:
     api.add_row("old", status)
     api.rows["old"]["execution_id"] = "arn:deleted"
@@ -841,11 +940,76 @@ def test_page_map_has_every_box_and_arrow_the_api_names() -> None:
     page = (ROOT / "ui" / "src" / "flowMap.js").read_text(encoding="utf-8")
     ids = set(re.findall(r'id: "([^"]+)"', page))
     flow = flow_module()
-    for box, arrows, _ in [flow.QUEUED, *flow.STAGES.values()]:
+    for box, arrows, _ in [flow.FROM_PAGE, flow.QUEUED, *flow.STAGES.values()]:
         assert box in ids
         for arrow in arrows:
             workers = flow.WORKERS - {"first-worker"} if "{worker}" in arrow else [""]
-            assert {arrow.format(worker=worker) for worker in workers} <= ids
+            senders = ["api", "schedule"] if "{sender}" in arrow else [""]
+            for worker in workers:
+                for sender in senders:
+                    assert arrow.format(worker=worker, sender=sender) in ids
+    assert {"first-worker-table", "api-table"} <= ids
+
+
+def test_schedule_text_is_the_same_everywhere() -> None:
+    assert flow_module().SCHEDULED_MESSAGE == SCHEDULED_MESSAGE
+
+
+def test_every_arrow_on_the_map_has_a_label() -> None:
+    page = (ROOT / "ui" / "src" / "flowMap.js").read_text(encoding="utf-8")
+    arrows = [line for line in page.splitlines() if ' d: "M' in line]
+    assert len(arrows) == 27
+    assert all(re.search(r'label: \["[^"]+"', line) for line in arrows)
+
+
+def test_page_chooses_the_right_job_for_the_map() -> None:
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js isn't installed")
+    done = subprocess.run(
+        [node, "--test", str(ROOT / "ui" / "tests" / "paths.test.js")],
+        capture_output=True, text=True, encoding="utf-8",
+    )
+    assert done.returncode == 0, done.stdout[-4000:] + done.stderr[-2000:]
+
+
+def test_jobs_sends_the_path_of_every_job_it_shows(api) -> None:
+    done = [
+        *START, *entered("Choose job type", "Run Fargate task", "Mark job as done", "Job done"),
+        {"type": "ExecutionSucceeded"},
+    ]
+    add_execution(api, "running", START, days_ago=3)
+    for number in range(6):
+        add_execution(api, f"job-{number}", done, status="done", days_ago=1 - number / 10)
+    _, body = jobs_page(api, 1, 5)
+    # Oldest first, and the running job although it is on another page of the list
+    assert [path["job_id"] for path in body["paths"]] == [
+        "running", "job-1", "job-2", "job-3", "job-4", "job-5",
+    ]
+    assert [path["active"] for path in body["paths"]] == [True] + [False] * 5
+    assert body["paths"][-1] == follow(api, "job-5")[0]
+
+
+def test_a_finished_path_is_only_read_once(api) -> None:
+    add_execution(api, "job", [*START, {"type": "ExecutionSucceeded"}], status="done")
+    first = api.call("GET", "/jobs")[1]["paths"]
+    api.histories.clear()
+    assert api.call("GET", "/jobs")[1]["paths"] == first
+
+
+def test_jobs_list_still_works_when_aws_refuses_a_history(api) -> None:
+    add_execution(api, "busy", START)
+    api.add_row("fine", "done")
+
+    def refuse(**_):
+        error = api.module.ClientError()
+        error.response = {"Error": {"Code": "ThrottlingException"}}
+        raise error
+
+    api.module.stepfunctions.paginate = refuse
+    status, body = api.call("GET", "/jobs")
+    assert status == 200 and len(body["jobs"]) == 2
+    assert [path["job_id"] for path in body["paths"]] == ["fine"]
 
 
 def test_jobs_does_not_send_execution_ids_to_the_page(api) -> None:
