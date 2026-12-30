@@ -201,7 +201,9 @@ def run_and_save(desktop, path):
 
 
 def use_libreoffice(home, path):
-    pipe = "pipe,name=macro;urp"
+    # Each job has its own name here. The LibreOffice of the job before takes a moment
+    # to close, and with the same name, this job could reach that one by mistake.
+    pipe = f"pipe,name={Path(home).name};urp"
     process = soffice(home, f"--accept={pipe}")
     too_slow = threading.Event()
     timer = threading.Timer(LIMIT_SECONDS, lambda: (too_slow.set(), stop(process)))

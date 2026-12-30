@@ -1,7 +1,8 @@
 """Lambda 4 for real: its container, LibreOffice and a macro. Needs Docker.
 
 tests/files/macro.xlsm was made with Excel. Cell F1 tells its macro what to do. The
-same code is in macro.bas beside it, so you can read it without Excel.
+same code is in macro.bas beside it, so you can read it without Excel. The tests need
+the file as it is, so only change a copy of it.
 """
 
 import json
@@ -33,12 +34,19 @@ class Folder:
         shutil.copy(source, f"/files/{key}")
 
 run_macro.s3 = Folder()
-errors = {}
+errors, addresses, soffice = {}, [], run_macro.soffice
+
+def start(home, *options):
+    if options[0].startswith("--accept="):  # not when it only converts a file
+        addresses.append(options[0])
+    return soffice(home, *options)
+
+run_macro.soffice = start
 for key in sys.argv[1:]:
     job = Path(key).stem
     run_macro.LIMIT_SECONDS = 10 if job == "never-ends" else 100
     errors[job] = run_macro.handler({"job_id": job, "input_key": key}, None)["error"]
-print(json.dumps(errors))
+print(json.dumps({"errors": errors, "addresses": addresses}))
 """
 
 
@@ -87,7 +95,7 @@ def jobs(tmp_path_factory) -> SimpleNamespace:
         IMAGE, "-c", RUN_JOBS, *(f"input/{file.name}" for file in inputs.iterdir()),
     )
     return SimpleNamespace(
-        errors=json.loads(output.splitlines()[-1]), outputs=folder / "outputs"
+        **json.loads(output.splitlines()[-1]), outputs=folder / "outputs"
     )
 
 
@@ -143,3 +151,9 @@ def test_macro_can_save_and_close_the_file_itself(jobs) -> None:
 def test_failed_job_says_why_and_saves_nothing(jobs, job: str, error: str) -> None:
     assert jobs.errors[job] == error
     assert not (jobs.outputs / job).exists()
+
+
+def test_a_job_cannot_reach_the_libreoffice_of_another_job(jobs) -> None:
+    # The one before takes a moment to close. A job that reached it would fail.
+    assert len(jobs.addresses) == 7  # every job except orders.xlsx, which is refused
+    assert len(set(jobs.addresses)) == 7
