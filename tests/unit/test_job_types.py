@@ -1,7 +1,8 @@
-"""The five V2 job types: the workflow's branches, the AWS parts and the job code."""
+"""The six job types: the workflow's branches, the AWS parts and the job code."""
 
 import io
 import re
+import shutil
 from fnmatch import fnmatchcase
 
 import pandas as pd
@@ -19,12 +20,14 @@ from aws_orchestrator_project.jobs import (
 from tests.unit.conftest import allowed_actions, only_id
 
 ORDERS_FILE = ROOT / "sample_data" / "orders.xlsx"
+MACRO_FILE = ROOT / "tests" / "files" / "macro.xlsm"
 FIRST_STEPS = {
     "job:lambda-1": "Run Lambda 1",
     "job:lambda-2": "Run Lambda 2",
     "job:format-orders": "Run Lambda 3",
     "job:sales-chart": "Run Fargate task",
     "job:pivot-summary": "Send EC2 command",
+    "job:run-macro": "Run Lambda 4",
 }
 
 
@@ -128,6 +131,19 @@ def test_workflow_waits_for_the_ec2_command(steps: dict) -> None:
     assert steps["EC2 command failed"]["Next"] == "Send to DeadLetterQueue"
 
 
+def test_failed_macro_goes_to_dead_letter_queue_with_its_own_error(steps: dict) -> None:
+    run = steps["Run Lambda 4"]
+    assert run["ResultSelector"] == {"Error.$": "$.Payload.error"}
+    assert run["ResultPath"] == "$.failure"  # where the next steps look for an error
+    assert run["Next"] == "Macro worked?"
+
+    [no_error] = steps["Macro worked?"]["Choices"]
+    assert no_error == {
+        "Variable": "$.failure.Error", "StringEquals": "", "Next": "Mark job as done",
+    }
+    assert steps["Macro worked?"]["Default"] == "Send to DeadLetterQueue"
+
+
 # --- The AWS parts ---
 
 
@@ -162,6 +178,34 @@ def test_jobs_can_only_read_input_and_write_outputs(template: Template) -> None:
         assert "/outputs/*" in str(allowed["s3:PutObject"])
         assert "/input/*" not in str(allowed["s3:PutObject"])
         assert not any(action.startswith("s3:Delete") for action in allowed)
+
+
+def test_an_uploaded_macro_can_only_read_input_and_write_outputs(
+    template: Template,
+) -> None:
+    [role] = [
+        role_id
+        for role_id in template.find_resources("AWS::IAM::Role")
+        if role_id.startswith("JobTypesLambda4ServiceRole")
+    ]
+    bucket = only_id(
+        template, "AWS::S3::Bucket", {"CorsConfiguration": Match.any_value()}
+    )
+
+    def files_in(folder: str) -> list:
+        return [{"Fn::Join": ["", [{"Fn::GetAtt": [bucket, "Arn"]}, f"/{folder}/*"]]}]
+
+    assert allowed_actions(template, role) == {
+        "s3:GetObject": files_in("input"),
+        "s3:PutObject": files_in("outputs"),
+    }
+
+
+def test_macro_job_is_a_container_with_enough_time_and_memory(template: Template) -> None:
+    template.has_resource_properties(
+        "AWS::Lambda::Function",
+        {"PackageType": "Image", "Timeout": 15 * 60, "MemorySize": 2048},
+    )
 
 
 def test_nothing_can_connect_to_the_network(template: Template) -> None:
@@ -222,6 +266,8 @@ def test_pivot_command_reads_the_chosen_file(template: Template, steps: dict) ->
     [
         (INPUT_KEY, True),
         ("input/My orders (2)_v1.xlsx", True),
+        ("input/My report.xlsm", True),
+        ("input/old.xls", False),
         ("input/$(reboot).xlsx", False),
         ("input/`id`.xlsx", False),
         ('input/a";id;".xlsx', False),
@@ -306,6 +352,23 @@ def test_lambdas_read_the_chosen_file(load, orders, path) -> None:
     job = {"job_id": "abc", "message": "job:x", "input_key": "input/mine.xlsx"}
     module.handler(job, None)
     module.s3.get_object.assert_called_once_with(Bucket="data", Key="input/mine.xlsx")
+
+
+def test_the_other_jobs_can_read_a_file_with_macros(load, tmp_path) -> None:
+    module = lambda_module(load, "format_orders/format_orders.py", MACRO_FILE.read_bytes())
+    module.handler({"job_id": "abc", "message": "job:x"}, None)
+    saved = module.s3.put_object.call_args.kwargs["Body"]
+    assert load_workbook(io.BytesIO(saved)).active["B2"].value == "Mug"
+
+    chart = load(JOBS_DIR / "sales_chart" / "sales_chart.py")
+    assert dict(chart.sales_by_product(MACRO_FILE.read_bytes()))["Laptop"] == 1850
+
+    # The EC2 job saves every input file under this name.
+    copy = shutil.copy(MACRO_FILE, tmp_path / "orders.xlsx")
+    pivot = load(JOBS_DIR / "pivot_summary" / "pivot_summary.py")
+    pivot.main(copy, tmp_path / "result.xlsx")
+    summary = pd.read_excel(tmp_path / "result.xlsx", sheet_name="Summary", index_col=0)
+    assert summary.loc["Total", "Total"] == 2365
 
 
 def test_format_orders_keeps_the_data_and_adds_the_format(load, orders) -> None:

@@ -18,6 +18,7 @@ main.narrow { max-width: 460px; }
 header { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
 h1 { font-size: 1.5rem; }
 h2 { font-size: 1.1rem; margin: 0 0 0.75rem; }
+h3 { font-size: 1rem; margin: 0; }
 .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 1.25rem; min-width: 0; }
 .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; align-items: start; }
 .wide { grid-column: 1 / -1; }
@@ -57,6 +58,11 @@ details[open] summary { margin-bottom: 0.75rem; }
 .input-file p { margin: 0.4rem 0 0; overflow-wrap: anywhere; }
 .input-row { display: flex; gap: 0.5rem; }
 select { flex: 1; min-width: 0; padding: 0.55rem; font: inherit; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: inherit; }
+.macro { margin-top: 1.25rem; padding-top: 1rem; border-top: 1px solid var(--line); }
+.macro p { margin: 0.25rem 0 0.75rem; overflow-wrap: anywhere; }
+.paging { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1rem; margin-bottom: 0.75rem; }
+.paging select { padding: 0.3rem; }
+.paging-buttons { display: flex; align-items: center; gap: 0.75rem; margin-left: auto; }
 #live-flow h2 { scroll-margin-top: 2rem; }
 #live-flow h2:focus { outline: none; }
 .flow-jobs { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 0.5rem; margin-bottom: 1rem; max-height: none; }

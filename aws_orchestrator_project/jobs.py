@@ -1,4 +1,4 @@
-"""The five V2 job types: what runs each one, and its steps in the workflow."""
+"""The six job types: what runs each one, and its steps in the workflow."""
 
 import shutil
 import subprocess
@@ -25,11 +25,13 @@ ROOT = Path(__file__).resolve().parent.parent
 JOBS_DIR = ROOT / "jobs"
 INPUT_KEY = "input/orders.xlsx"  # what a job reads if no other file was chosen
 # The names that api.py accepts. They are safe inside double quotes in a shell.
-INPUT_KEY_PATTERN = r"^input/[A-Za-z0-9][A-Za-z0-9 ._()-]{0,99}\.xlsx$"
+INPUT_KEY_PATTERN = r"^input/[A-Za-z0-9][A-Za-z0-9 ._()-]{0,99}\.xls[xm]$"
 
 # A message "job:<type>" on WorkQueue runs that type of job.
 JOB_PREFIX = "job:"
-JOB_TYPES = ["lambda-1", "lambda-2", "format-orders", "sales-chart", "pivot-summary"]
+JOB_TYPES = [
+    "lambda-1", "lambda-2", "format-orders", "sales-chart", "pivot-summary", "run-macro",
+]
 
 # Files that Windows, Google Drive and Python add, which AWS doesn't need
 JUNK = ["desktop.ini", "**/desktop.ini", "__pycache__"]
@@ -78,7 +80,7 @@ def try_three_times(task) -> None:
 
 
 class JobTypes(Construct):
-    """Creates the five job types and connects them to the workflow's Choice."""
+    """Creates the job types and connects them to the workflow's Choice."""
 
     def __init__(
         self,
@@ -143,6 +145,7 @@ class JobTypes(Construct):
             ),
             "sales-chart": self.fargate_job(),
             "pivot-summary": self.ec2_job(),
+            "run-macro": self.macro_job(),
         }
         assert list(starts) == JOB_TYPES
         for job_type, start in starts.items():
@@ -409,3 +412,48 @@ class JobTypes(Construct):
             .otherwise(command_failed.next(self.on_failed))
         )
         return send.next(wait).next(check).next(finished)
+
+    def macro_job(self) -> sfn.IChainable:
+        # LibreOffice is too big for an ordinary Lambda, so this one is a container.
+        function = lambda_.DockerImageFunction(
+            self,
+            "Lambda4",
+            code=lambda_.DockerImageCode.from_image_asset(
+                str(JOBS_DIR / "run_macro"),
+                exclude=JUNK,
+                platform=ecr_assets.Platform.LINUX_AMD64,
+            ),
+            timeout=Duration.minutes(15),
+            memory_size=2048,  # more memory also means a faster processor
+            log_group=one_week_logs(self, "Lambda4Logs"),
+            environment={"DATA_BUCKET": self.bucket.bucket_name},
+        )
+        # A macro can do anything that this Lambda can do. So its role is narrower
+        # than the other jobs' roles: it can't list or delete any files.
+        for action, folder in {"s3:GetObject": "input", "s3:PutObject": "outputs"}.items():
+            function.add_to_role_policy(
+                iam.PolicyStatement(
+                    actions=[action],
+                    resources=[self.bucket.arn_for_objects(f"{folder}/*")],
+                )
+            )
+
+        run = tasks.LambdaInvoke(
+            self,
+            "Run Lambda 4",
+            lambda_function=function,
+            retry_on_service_exceptions=False,
+            # The Lambda returns an error text, which is empty if the macro worked.
+            result_selector={"Error": sfn.JsonPath.string_at("$.Payload.error")},
+            result_path="$.failure",
+        )
+        try_three_times(run)
+        run.add_catch(self.on_failed, result_path="$.failure")
+
+        # A macro that fails would only fail again, so it isn't tried three times.
+        worked = (
+            sfn.Choice(self, "Macro worked?")
+            .when(sfn.Condition.string_equals("$.failure.Error", ""), self.on_done)
+            .otherwise(self.on_failed)
+        )
+        return run.next(worked)

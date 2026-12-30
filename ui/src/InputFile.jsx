@@ -9,11 +9,11 @@ export default function InputFile({ inputs, value, onChange, onUpload }) {
 
   const upload = async (file) => {
     if (!file) return;
-    if (!file.name.toLowerCase().endsWith(".xlsx"))
-      return setState({ text: "Choose an .xlsx file.", bad: true });
+    if (!/\.xls[xm]$/i.test(file.name))
+      return setState({ text: "Choose an .xlsx or .xlsm file.", bad: true });
     if (file.size > MAX_MB * 1024 * 1024)
       return setState({ text: `The file is over ${MAX_MB} MB.`, bad: true });
-    const name = file.name.replace(/\.xlsx$/i, ".xlsx");
+    const name = file.name.replace(/\.xls[xm]$/i, (ending) => ending.toLowerCase());
     if (name.toLowerCase() === inputs.default)
       return setState({
         text: `${inputs.default} is the sample file. Rename your file, then upload it.`,
@@ -55,7 +55,7 @@ export default function InputFile({ inputs, value, onChange, onUpload }) {
         <input
           ref={picker}
           type="file"
-          accept=".xlsx"
+          accept=".xlsx,.xlsm"
           hidden
           onChange={(event) => {
             upload(event.target.files[0]);
@@ -64,7 +64,9 @@ export default function InputFile({ inputs, value, onChange, onUpload }) {
         />
       </div>
       <p role="status" className={state.bad ? "error" : "muted"}>
-        {state.text || "Excel (.xlsx) with the columns Order ID, Product, Status and Value."}
+        {state.text ||
+          "Excel (.xlsx or .xlsm). Lambda 3, Fargate and EC2 need the columns Order ID, " +
+            "Product, Status and Value."}
       </p>
     </div>
   );

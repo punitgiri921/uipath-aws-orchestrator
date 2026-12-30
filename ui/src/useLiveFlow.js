@@ -32,13 +32,10 @@ export function useLiveFlow(pageKey, { onFinished, onKeyRefused }) {
   const follow = useCallback((job) => setJobs((now) => addJob(now, { ...job, clicked: true })), []);
 
   // Also follow jobs that are already running, such as scheduled ones.
-  const followRunning = useCallback((rows) => {
-    const running = rows.filter(
-      (row) =>
-        row.status === "in progress" && Date.now() - new Date(row.updated_at) < RECENT_MS,
-    );
+  const followRunning = useCallback((running) => {
+    const recent = running.filter((row) => Date.now() - new Date(row.updated_at) < RECENT_MS);
     setJobs((now) =>
-      running.reduce((all, row) => addJob(all, { id: row.job_id, message: row.message }), now),
+      recent.reduce((all, row) => addJob(all, { id: row.job_id, message: row.message }), now),
     );
   }, []);
 

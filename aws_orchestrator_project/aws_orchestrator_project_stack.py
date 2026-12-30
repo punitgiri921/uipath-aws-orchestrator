@@ -270,7 +270,7 @@ class AwsOrchestratorProjectStack(Stack):
             result_path="$.failure",
         )
 
-        # "job:<type>" runs one of the five job types. Any other text goes to
+        # "job:<type>" runs one of the six job types. Any other text goes to
         # the first worker, as in V1.
         choose_type = sfn.Choice(self, "Choose job type")
         self.job_types = JobTypes(

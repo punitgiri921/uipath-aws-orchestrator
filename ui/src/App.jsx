@@ -11,12 +11,14 @@ const JOB_TYPES = [
   { id: "sales-chart", name: "Fargate", about: "Draws the sales by product chart" },
   { id: "pivot-summary", name: "EC2", about: "Builds the pivot summary sheet" },
 ];
+const MACRO_JOB = { id: "run-macro", name: "Excel macro", about: "Runs btn_run_macro" };
+const PAGE_SIZES = [5, 10, 20, 50]; // the API accepts these sizes only
 const REFRESH_MS = 5000;
 const KEY_NAME = "orchestrator.pageKey";
 const SAMPLE_ONLY = { files: ["orders.xlsx"], default: "orders.xlsx" };
 
 function jobName(message) {
-  const type = JOB_TYPES.find(({ id }) => message === `job:${id}`);
+  const type = [...JOB_TYPES, MACRO_JOB].find(({ id }) => message === `job:${id}`);
   return type ? `${type.name}: ${type.about}` : message;
 }
 
@@ -55,6 +57,7 @@ function KeyForm({ onSave, error }) {
 function RunForm({ onRun, busy, inputs, onUpload }) {
   const [type, setType] = useState(JOB_TYPES[0].id);
   const [file, setFile] = useState(inputs.default);
+  const canHaveMacro = file.endsWith(".xlsm");
   return (
     <form
       className="card"
@@ -64,6 +67,12 @@ function RunForm({ onRun, busy, inputs, onUpload }) {
       }}
     >
       <h2>Run a job</h2>
+      <InputFile
+        inputs={inputs}
+        value={file}
+        onChange={setFile}
+        onUpload={async (chosen, name) => setFile(await onUpload(chosen, name))}
+      />
       <fieldset>
         <legend className="muted">Choose a job type</legend>
         {JOB_TYPES.map(({ id, name, about }) => (
@@ -81,13 +90,22 @@ function RunForm({ onRun, busy, inputs, onUpload }) {
           </label>
         ))}
       </fieldset>
-      <InputFile
-        inputs={inputs}
-        value={file}
-        onChange={setFile}
-        onUpload={async (chosen, name) => setFile(await onUpload(chosen, name))}
-      />
       <button disabled={busy}>Run job</button>
+      <section className="macro">
+        <h3>Excel macro</h3>
+        <p className="muted">
+          {canHaveMacro
+            ? `Runs the macro btn_run_macro in ${file} with LibreOffice, not Excel.`
+            : "Upload or choose an .xlsm file above. This runs its macro btn_run_macro."}
+        </p>
+        <button
+          type="button"
+          disabled={busy || !canHaveMacro}
+          onClick={() => onRun(MACRO_JOB.id, file)}
+        >
+          Run macro
+        </button>
+      </section>
     </form>
   );
 }
@@ -129,49 +147,92 @@ function Downloads({ files }) {
   );
 }
 
-function JobsList({ jobs }) {
+function Paging({ data, view, onView }) {
+  const pages = Math.max(1, Math.ceil(data.total / view.size));
+  const page = Math.min(view.page, pages); // jobs can't be on a page past the end
+  const first = (data.page - 1) * data.page_size + 1;
+  return (
+    <div className="paging">
+      <label>
+        Jobs per page{" "}
+        <select
+          value={view.size}
+          onChange={(event) => onView({ page: 1, size: Number(event.target.value) })}
+        >
+          {PAGE_SIZES.map((size) => <option key={size}>{size}</option>)}
+        </select>
+      </label>
+      <span className="muted">
+        Showing {first}–{first + data.jobs.length - 1} of {data.total}
+      </span>
+      <div className="paging-buttons">
+        <button
+          className="secondary small"
+          disabled={page === 1}
+          onClick={() => onView({ ...view, page: page - 1 })}
+        >
+          Previous
+        </button>
+        <span className="muted">Page {page} of {pages}</span>
+        <button
+          className="secondary small"
+          disabled={page === pages}
+          onClick={() => onView({ ...view, page: page + 1 })}
+        >
+          Next
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function JobsList({ data, view, onView }) {
   const [open, setOpen] = useState(true);
+  const { jobs, total } = data;
   return (
     <details
       className="card wide"
       open={open}
       onToggle={(event) => setOpen(event.currentTarget.open)}
     >
-      <summary><h2>Jobs ({jobs.length})</h2></summary>
-      {jobs.length === 0 ? (
+      <summary><h2>Jobs ({total})</h2></summary>
+      {total === 0 ? (
         <p className="muted">No jobs yet.</p>
       ) : (
-        <div className="scroll">
-          <table>
-            <thead>
-              <tr>
-                <th>Job</th>
-                <th>Status</th>
-                <th>Updated</th>
-                <th>Output in S3</th>
-                <th>Files</th>
-              </tr>
-            </thead>
-            <tbody>
-              {jobs.map((job) => (
-                <tr key={job.job_id}>
-                  <td>
-                    {jobName(job.message)}
-                    {job.input_key && (
-                      <div className="muted">Input: {job.input_key.replace("input/", "")}</div>
-                    )}
-                  </td>
-                  <td>
-                    <span className={`status ${job.status.replace(" ", "-")}`}>{job.status}</span>
-                  </td>
-                  <td className="nowrap">{new Date(job.updated_at).toLocaleString()}</td>
-                  <td>{job.output ? <code>{job.output}</code> : "–"}</td>
-                  <td><Downloads files={job.files} /></td>
+        <>
+          <Paging data={data} view={view} onView={onView} />
+          <div className="scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Job</th>
+                  <th>Status</th>
+                  <th>Updated</th>
+                  <th>Output in S3</th>
+                  <th>Files</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+              </thead>
+              <tbody>
+                {jobs.map((job) => (
+                  <tr key={job.job_id}>
+                    <td>
+                      {jobName(job.message)}
+                      {job.input_key && (
+                        <div className="muted">Input: {job.input_key.replace("input/", "")}</div>
+                      )}
+                    </td>
+                    <td>
+                      <span className={`status ${job.status.replace(" ", "-")}`}>{job.status}</span>
+                    </td>
+                    <td className="nowrap">{new Date(job.updated_at).toLocaleString()}</td>
+                    <td>{job.output ? <code>{job.output}</code> : "–"}</td>
+                    <td><Downloads files={job.files} /></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </>
       )}
     </details>
   );
@@ -184,6 +245,9 @@ export default function App() {
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const [inputs, setInputs] = useState(SAMPLE_ONLY);
+  const [view, setView] = useState({ page: 1, size: 10 }); // the part of the jobs list to show
+  const latestView = useRef(view);
+  latestView.current = view;
   const flowHeading = useRef(null);
 
   const saveKey = (key) => {
@@ -217,14 +281,15 @@ export default function App() {
 
   const refresh = useCallback(async () => {
     try {
-      const answer = await callApi(pageKey, "jobs");
+      const answer = await callApi(pageKey, `jobs?page=${view.page}&page_size=${view.size}`);
+      if (latestView.current !== view) return; // another page was chosen in the meantime
       setData(answer);
-      followRunning(answer.jobs);
+      followRunning(answer.running);
       setError("");
     } catch (problem) {
       showError(problem);
     }
-  }, [pageKey, showError, followRunning]);
+  }, [pageKey, view, showError, followRunning]);
   refreshRef.current = refresh;
 
   const loadInputs = useCallback(async () => {
@@ -320,7 +385,7 @@ export default function App() {
           <p className="muted">Loading jobs…</p>
         )}
         <LiveFlow flow={flow} jobName={jobName} headingRef={flowHeading} />
-        {data && <JobsList jobs={data.jobs} />}
+        {data && <JobsList data={data} view={view} onView={setView} />}
       </div>
     </main>
   );

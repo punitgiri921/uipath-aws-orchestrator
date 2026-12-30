@@ -11,6 +11,7 @@ GIVE_UP = timedelta(minutes=20)
 QUEUED = ("queue", ["api-queue"], "in WorkQueue")
 STARTED = ("workflow", ["queue-pipe", "pipe-workflow"], "Step Functions started")
 EC2_RUNNING = ("ec2", ["workflow-ec2"], "EC2 SSM command running")
+MACRO_RUNNING = ("lambda-4", ["workflow-lambda-4"], "LibreOffice: running macro")
 SENT_TO_DLQ = ("dlq", ["workflow-dlq"], "failed, sent to DLQ")
 DONE = ("table", ["workflow-table"], "done")
 
@@ -32,6 +33,8 @@ STAGES = {
     "Check EC2 command": EC2_RUNNING,
     "EC2 command finished?": EC2_RUNNING,
     "EC2 command failed": ("ec2", [], "EC2 SSM command failed"),
+    "Run Lambda 4": MACRO_RUNNING,
+    "Macro worked?": MACRO_RUNNING,
     "Run worker": ("first-worker", ["workflow-first-worker"], "first worker running"),
     # The files are saved by the end of the worker's own step.
     "Mark job as done": ("bucket", ["{worker}-bucket"], "writing outputs"),
@@ -40,7 +43,7 @@ STAGES = {
     "Mark job as failed": SENT_TO_DLQ,
     "Job failed": SENT_TO_DLQ,
 }
-WORKERS = {"lambda-1", "lambda-2", "lambda-3", "fargate", "ec2", "first-worker"}
+WORKERS = {"lambda-1", "lambda-2", "lambda-3", "lambda-4", "fargate", "ec2", "first-worker"}
 
 # How an execution can end without reaching one of the workflow's own end steps
 BAD_ENDS = {

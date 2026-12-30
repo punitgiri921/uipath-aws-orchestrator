@@ -2,6 +2,7 @@
 
 import json
 import logging
+import math
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor
@@ -35,7 +36,7 @@ DEAD_LETTER_QUEUE_URL = os.environ["DEAD_LETTER_QUEUE_URL"]
 JOB_TYPES = os.environ["JOB_TYPES"].split(",")
 DATA_BUCKET = os.environ["DATA_BUCKET"]
 
-NEWEST_JOBS = 50
+PAGE_SIZES = (5, 10, 20, 50)  # how many jobs the page can show at a time
 DEAD_LETTER_DAYS = 14  # DeadLetterQueue deletes messages after this long
 HOLD_SECONDS = 60  # how long messages stay hidden while retry looks through them
 MAX_LOOKS = 15
@@ -47,8 +48,11 @@ DEFAULT_INPUT = "orders.xlsx"
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 # These names are safe in the EC2 job's shell command. PivotDocument in jobs.py
 # checks the same pattern.
-INPUT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._()-]{0,99}\.xlsx")
-XLSX_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+INPUT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._()-]{0,99}\.xls[xm]")
+CONTENT_TYPES = {
+    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "xlsm": "application/vnd.ms-excel.sheet.macroEnabled.12",
+}
 
 
 class ApiError(Exception):
@@ -104,8 +108,8 @@ def check_input_name(name):
     if not isinstance(name, str) or not INPUT_NAME.fullmatch(name):
         raise ApiError(
             400,
-            "The input must be an .xlsx file. Its name can use English letters, "
-            "numbers, spaces and . _ - ( ), up to 100 characters before .xlsx.",
+            "The input must be an .xlsx or .xlsm file. Its name can use English "
+            "letters, numbers, spaces and . _ - ( ), up to 100 characters plus the ending.",
         )
     return name
 
@@ -115,7 +119,10 @@ def run(event):
     job_type = body.get("job_type")
     if job_type not in JOB_TYPES:
         raise ApiError(400, f"job_type must be one of: {', '.join(JOB_TYPES)}")
-    key = INPUT_FOLDER + check_input_name(body.get("input_file", DEFAULT_INPUT))
+    name = check_input_name(body.get("input_file", DEFAULT_INPUT))
+    if job_type == "run-macro" and not name.endswith(".xlsm"):
+        raise ApiError(400, "Choose an .xlsm file. Other files can't have a macro.")
+    key = INPUT_FOLDER + name
     if key not in list_keys(key):
         raise ApiError(404, "That input file isn't in the input folder.")
     return 202, {"job_id": start_job(f"job:{job_type}", key)}
@@ -143,18 +150,19 @@ def list_inputs(event):
 
 
 def upload_link(event):
-    """Return a short-lived form that can upload one .xlsx file, under one name."""
+    """Return a short-lived form that can upload one Excel file, under one name."""
     name = check_input_name(read_body(event).get("name"))
     if name.lower() == DEFAULT_INPUT:
         raise ApiError(
             400, f"{DEFAULT_INPUT} is the sample file. Rename your file, then upload it."
         )
+    content_type = CONTENT_TYPES[name.rsplit(".", 1)[-1]]
     form = s3.generate_presigned_post(
         Bucket=DATA_BUCKET,
         Key=INPUT_FOLDER + name,
-        Fields={"Content-Type": XLSX_TYPE},
+        Fields={"Content-Type": content_type},
         Conditions=[
-            {"Content-Type": XLSX_TYPE},
+            {"Content-Type": content_type},
             ["content-length-range", 1, MAX_UPLOAD_BYTES],
         ],
         ExpiresIn=LINK_SECONDS,
@@ -199,28 +207,47 @@ def add_files(jobs):
         ]
 
 
+def read_paging(event):
+    asked = event.get("queryStringParameters") or {}
+    try:
+        page, size = int(asked.get("page", 1)), int(asked.get("page_size", 50))
+    except ValueError:
+        page = size = 0
+    if page < 1 or size not in PAGE_SIZES:
+        raise ApiError(400, "page must be 1 or more, and page_size 5, 10, 20 or 50.")
+    return page, size
+
+
 def list_jobs(event):
-    rows, page = [], {}
+    """One page of the jobs, newest first, and every running or failed job."""
+    page, size = read_paging(event)
+    rows, answer = [], {}
     while True:
-        page = jobs_table.scan(
-            **({"ExclusiveStartKey": page["LastEvaluatedKey"]} if page else {})
+        answer = jobs_table.scan(
+            **({"ExclusiveStartKey": answer["LastEvaluatedKey"]} if answer else {})
         )
-        rows += page["Items"]
-        if "LastEvaluatedKey" not in page:
+        rows += answer["Items"]
+        if "LastEvaluatedKey" not in answer:
             break
     # The page has no use for execution IDs, and they contain the AWS account ID.
     rows = [
         {name: value for name, value in row.items() if name != "execution_id"}
         for row in rows
     ]
-    rows.sort(key=lambda row: row["updated_at"], reverse=True)
+    rows.sort(key=lambda row: (row["updated_at"], row["job_id"]), reverse=True)
 
-    newest = rows[:NEWEST_JOBS]
-    add_files(newest)
+    last_page = max(1, math.ceil(len(rows) / size))
+    page = min(page, last_page)
+    shown = rows[(page - 1) * size : page * size]
+    add_files(shown)
 
     oldest = (now() - timedelta(days=DEAD_LETTER_DAYS)).isoformat()
     return 200, {
-        "jobs": newest,
+        "jobs": shown,
+        "total": len(rows),
+        "page": page,
+        "page_size": size,
+        "running": [row for row in rows if row["status"] == "in progress"],
         "dead_letters": [
             row
             for row in rows

@@ -113,7 +113,7 @@ def test_api_can_only_read_histories_of_this_workflow(template: Template) -> Non
     assert ":execution:" in text and workflow in text and text.endswith('":*"]]}')
 
 
-def test_api_can_only_read_outputs_and_add_xlsx_inputs(template: Template) -> None:
+def test_api_can_only_read_outputs_and_add_excel_inputs(template: Template) -> None:
     bucket = data_bucket_id(template)
     statements = [
         statement
@@ -138,7 +138,10 @@ def test_api_can_only_read_outputs_and_add_xlsx_inputs(template: Template) -> No
         {
             "Action": "s3:PutObject",
             "Effect": "Allow",
-            "Resource": {"Fn::Join": ["", [bucket_arn, "/input/*.xlsx"]]},
+            "Resource": [
+                {"Fn::Join": ["", [bucket_arn, "/input/*.xlsx"]]},
+                {"Fn::Join": ["", [bucket_arn, "/input/*.xlsm"]]},
+            ],
         },
     ]
 
@@ -356,7 +359,10 @@ def api(load):
 
 @pytest.mark.parametrize("job_type", JOB_TYPES)
 def test_run_puts_the_job_on_the_work_queue(api, job_type: str) -> None:
-    status, body = api.call("POST", "/run", {"job_type": job_type})
+    api.s3.keys.append("input/mine.xlsm")
+    status, body = api.call(
+        "POST", "/run", {"job_type": job_type, "input_file": "mine.xlsm"}
+    )
 
     assert status == 202
     assert [m["Body"] for m in api.sqs.queues["work"]] == [f"job:{job_type}"]
@@ -369,6 +375,13 @@ def test_run_puts_the_job_on_the_work_queue(api, job_type: str) -> None:
 def test_run_refuses_an_unknown_type(api, body) -> None:
     status, answer = api.call("POST", "/run", body)
     assert status == 400 and answer["error"]
+    assert api.sqs.queues["work"] == []
+
+
+@pytest.mark.parametrize("chosen", [{}, {"input_file": "orders.xlsx"}])
+def test_macro_job_needs_a_file_that_can_have_a_macro(api, chosen) -> None:
+    status, answer = api.call("POST", "/run", {"job_type": "run-macro", **chosen})
+    assert status == 400 and ".xlsm" in answer["error"]
     assert api.sqs.queues["work"] == []
 
 
@@ -387,6 +400,64 @@ def test_jobs_lists_every_page_newest_first(api) -> None:
     assert [job["job_id"] for job in body["jobs"]] == [
         "job-4", "job-3", "job-2", "job-1", "job-0",
     ]
+
+
+def jobs_page(api, page: int, size: int) -> tuple[list[str], dict]:
+    status, body = api.call(
+        "GET", "/jobs", query={"page": str(page), "page_size": str(size)}
+    )
+    assert status == 200
+    return [job["job_id"] for job in body["jobs"]], body
+
+
+def test_jobs_can_be_read_one_page_at_a_time(api) -> None:
+    for number in range(12):
+        api.add_row(f"job-{number}", "done", days_ago=12 - number, files=["a.txt"])
+
+    first, body = jobs_page(api, 1, 5)
+    assert first == ["job-11", "job-10", "job-9", "job-8", "job-7"]
+    assert (body["total"], body["page"], body["page_size"]) == (12, 1, 5)
+    assert len(api.s3.links) == 5  # none for the jobs on other pages
+
+    assert jobs_page(api, 2, 5)[0] == ["job-6", "job-5", "job-4", "job-3", "job-2"]
+    assert jobs_page(api, 3, 5)[0] == ["job-1", "job-0"]
+    assert len(jobs_page(api, 1, 20)[0]) == 12
+
+
+def test_a_page_past_the_end_shows_the_last_page(api) -> None:
+    empty, body = jobs_page(api, 4, 10)
+    assert empty == [] and (body["total"], body["page"]) == (0, 1)
+
+    for number in range(11):
+        api.add_row(f"job-{number}", "done", days_ago=11 - number)
+    last, body = jobs_page(api, 4, 10)
+    assert last == ["job-0"] and body["page"] == 2
+
+
+@pytest.mark.parametrize(
+    "query",
+    [{"page": "0"}, {"page": "-1"}, {"page": "two"}, {"page_size": "7"}, {"page_size": ""}],
+)
+def test_jobs_refuses_a_page_that_cannot_exist(api, query) -> None:
+    status, body = api.call("GET", "/jobs", query=query)
+    assert status == 400 and body["error"]
+
+
+def test_running_and_failed_jobs_are_listed_whatever_the_page(api) -> None:
+    api.add_row("running", "in progress", days_ago=3)
+    api.add_row("bad", "failed", days_ago=2)
+    for number in range(6):
+        api.add_row(f"job-{number}", "done")
+    shown, body = jobs_page(api, 1, 5)
+    assert not {"running", "bad"} & set(shown)
+    assert [job["job_id"] for job in body["running"]] == ["running"]
+    assert [job["job_id"] for job in body["dead_letters"]] == ["bad"]
+
+
+def test_page_offers_the_sizes_that_the_api_accepts(api) -> None:
+    page = (ROOT / "ui" / "src" / "App.jsx").read_text(encoding="utf-8")
+    [sizes] = re.findall(r"const PAGE_SIZES = (\[[0-9, ]+\]);", page)
+    assert json.loads(sizes) == list(api.module.PAGE_SIZES) == [5, 10, 20, 50]
 
 
 def test_finished_job_has_one_link_per_file(api) -> None:
@@ -523,23 +594,33 @@ def test_inputs_lists_the_files_a_job_can_use(api) -> None:
     )
 
 
-def test_upload_link_is_short_lived_and_for_one_small_xlsx_file(api) -> None:
-    status, body = api.call("POST", "/inputs", {"name": "May (1).xlsx"})
+@pytest.mark.parametrize(
+    "name, content_type",
+    [
+        (
+            "May (1).xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ),
+        ("May (1).xlsm", "application/vnd.ms-excel.sheet.macroEnabled.12"),
+    ],
+)
+def test_upload_link_is_short_lived_and_for_one_small_file(api, name, content_type) -> None:
+    status, body = api.call("POST", "/inputs", {"name": name})
     assert status == 200
     assert body == {
-        "url": "https://bucket",
-        "fields": {"key": "input/May (1).xlsx"},
-        "name": "May (1).xlsx",
+        "url": "https://bucket", "fields": {"key": f"input/{name}"}, "name": name,
     }
     [form] = api.s3.forms
-    assert form["Bucket"] == "data" and form["Key"] == "input/May (1).xlsx"
+    assert form["Bucket"] == "data" and form["Key"] == f"input/{name}"
     assert form["ExpiresIn"] == 300
     assert ["content-length-range", 1, 5 * 1024 * 1024] in form["Conditions"]
-    assert {"Content-Type": form["Fields"]["Content-Type"]} in form["Conditions"]
+    assert form["Fields"] == {"Content-Type": content_type}
+    assert {"Content-Type": content_type} in form["Conditions"]
 
 
 BAD_NAMES = [
-    None, 5, "", ".xlsx", "a.csv", "a.xlsx.exe", "a.xlsx\n", "../a.xlsx", "b/a.xlsx",
+    None, 5, "", ".xlsx", ".xlsm", "a.csv", "a.xls", "a.xlsb", "a.xlsm.exe",
+    "a.xlsx.exe", "a.xlsx\n", "../a.xlsx", "b/a.xlsx",
     "$(id).xlsx", 'a".xlsx', "caf\u00e9.xlsx", "a" * 101 + ".xlsx",
 ]
 
@@ -662,6 +743,21 @@ def test_flow_shows_tries_and_the_dead_letter_queue(api) -> None:
     ]
     assert job["trail"][-3]["tries"] == 3
     assert job["error"] == "Oh no" and not job["active"]
+
+
+def test_flow_shows_the_macro_job(api) -> None:
+    events = [
+        *START, *entered("Choose job type", "Run Lambda 4"), {"type": "TaskScheduled"},
+        *entered("Macro worked?", "Mark job as done", "Job done"),
+        {"type": "ExecutionSucceeded"},
+    ]
+    add_execution(api, "macro", events, status="done", message="job:run-macro")
+    [job] = follow(api, "macro")
+    assert texts(job)[-4:] == [
+        "Choice: run-macro", "LibreOffice: running macro", "writing outputs", "done",
+    ]
+    assert job["trail"][-3]["box"] == "lambda-4"
+    assert job["trail"][-2]["arrows"] == ["lambda-4-bucket"]
 
 
 def test_flow_shows_the_ec2_loop_as_one_step(api) -> None:
